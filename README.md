@@ -56,6 +56,26 @@ its transport before the final stop RPC so an RPC exception cannot leave a
 destructor that later calls a freed robot. Arms in different startup groups
 are not stopped together during normal cleanup.
 
+Every activation first runs `rokae_shutdown_guard --startup-reset` in a separate
+process, before creating the driver's SDK connection or powering on. Only an
+idle or realtime-controlling robot is accepted for recovery. The helper tries
+to stop the previous realtime move, stops state reception, requests Idle and
+power-off, verifies both the idle operation state and power-off, then disconnects.
+The driver creates a fresh SDK session only after the helper succeeds; it then
+performs the normal automatic-mode, RtCommand, state-reception and power-on
+sequence. This also handles an abandoned realtime session after a previous
+program crashed. It runs on every activation without an extra parameter.
+
+An active non-realtime operation or unknown state refuses recovery. On refusal
+the helper exits without SDK stop/disconnect/destructors, because those can
+stop another client's motion (the [SDK method documentation](https://docs.rokae.com/docs/SDK--0-7-x-AR/cpp/cpp_method/#disconnectfromrobot)
+also specifies that disconnect stops robot motion). Only the helper exits; the controller process
+receives an activation error and rolls back its own startup group. A missing
+helper, SDK error or 5-second timeout also prevents activation. A timeout leaves
+the physical controller state unconfirmed; it is not reported as a successful
+power-off. This sequence does not change the pendant's RCI switch, clear alarms
+or authorize concurrent clients controlling the same arm.
+
 When resources are live, `rokae_shutdown_guard` supervises cleanup in a separate
 process/session. The normal cleanup budget is 3 seconds, including callback
 locks, SDK calls, joins and SDK destruction. An unresolved worker or session

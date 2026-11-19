@@ -1,5 +1,6 @@
 #include "rokae/robot.h"
 #include "bounded_processes.h"
+#include "startup_reset.h"
 
 #include <cerrno>
 #include <chrono>
@@ -15,11 +16,119 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
+#include <thread>
 
 extern char** environ;
 
 namespace {
 using Clock = std::chrono::steady_clock;
+
+struct StartupResetBackend {
+    rokae::xMateErProRobot robot;
+    std::shared_ptr<rokae::RtMotionControlCobot<7>> rt;
+    const char* remote{nullptr};
+    bool claimed{false};
+    rokae::OperationState initial{rokae::OperationState::unknown};
+
+    static void check(const std::error_code& ec, const char* operation) {
+        if (ec) throw std::runtime_error(std::string(operation) + ": " + ec.message());
+    }
+    bool claimIfIdleOrRealtime() {
+        std::error_code ec;
+        initial = robot.operationState(ec);
+        check(ec, "startup operationState");
+        const auto power = robot.powerState(ec);
+        check(ec, "startup powerState");
+        std::fprintf(stderr, "Rokae startup reset %s: operation=%d, power=%d\n",
+                     remote, static_cast<int>(initial), static_cast<int>(power));
+        claimed = initial == rokae::OperationState::idle || initial == rokae::OperationState::rtControlling;
+        return claimed;
+    }
+    void stopRealtimeMove() {
+        if (initial != rokae::OperationState::rtControlling) return;
+        try {
+            rt = robot.getRtMotionController().lock();
+            if (!rt) throw std::runtime_error("no realtime controller handle");
+            rt->stopMove();
+        } catch (const std::exception& e) {
+            // A fresh SDK client may reject stopMove on an old session. Do not
+            // treat that as recovery success: Idle/off must still be confirmed.
+            std::fprintf(stderr, "Rokae startup reset %s: stopMove failed: %s; requiring verified Idle/off\n",
+                         remote, e.what());
+        }
+    }
+    void stopStateStream() { robot.stopReceiveRobotState(); }
+    void setIdle() {
+        std::error_code ec;
+        robot.setMotionControlMode(rokae::MotionControlMode::Idle, ec);
+        check(ec, "startup Idle");
+    }
+    void powerOff() {
+        std::error_code ec;
+        robot.setPowerState(false, ec);
+        check(ec, "startup power-off");
+    }
+    bool confirmIdleAndOff() {
+        const auto deadline = Clock::now() + std::chrono::seconds(2);
+        do {
+            std::error_code ec;
+            const auto operation = robot.operationState(ec);
+            check(ec, "confirm startup operationState");
+            const auto power = robot.powerState(ec);
+            check(ec, "confirm startup powerState");
+            if (operation == rokae::OperationState::idle && power == rokae::PowerState::off) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        } while (Clock::now() < deadline);
+        return false;
+    }
+    void disconnect() {
+        if (rt) rt->disconnectNetwork();
+        std::error_code ec;
+        robot.disconnectFromRobot(ec);
+        check(ec, "startup disconnectFromRobot");
+    }
+};
+
+[[noreturn]] void startupReset(const char* remote, const char* local) {
+    StartupResetBackend backend;
+    backend.remote = remote;
+    try {
+        backend.robot.connectToRobot(remote, local);
+        const auto decision = rokae_ros2_control::detail::resetStartupSession(backend);
+        if (decision == rokae_ros2_control::detail::StartupResetDecision::refused) {
+            std::fprintf(stderr, "Rokae startup reset %s refused: another operation is active; skipping SDK stop/disconnect/destructors\n", remote);
+            std::_Exit(rokae_ros2_control::detail::kStartupResetRefused);
+        }
+        std::fprintf(stderr, "Rokae startup reset %s complete: Idle/off confirmed and old session disconnected\n", remote);
+        // All network cleanup already completed. OS process teardown releases
+        // the remaining SDK storage without potentially blocking destructors.
+        std::_Exit(EXIT_SUCCESS);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "Rokae startup reset %s failed: %s\n", remote, e.what());
+    } catch (...) {
+        std::fprintf(stderr, "Rokae startup reset %s failed: unknown exception\n", remote);
+    }
+    // Do not stop an unclaimed/unknown operation. Only a previously accepted
+    // idle/RT session is eligible for failure cleanup; never start any motion.
+    if (backend.claimed) {
+        try { backend.robot.stopReceiveRobotState(); }
+        catch (const std::exception& e) { std::fprintf(stderr, "Rokae startup failure state stream %s: %s\n", remote, e.what()); }
+        catch (...) { std::fprintf(stderr, "Rokae startup failure state stream %s: unknown exception\n", remote); }
+        try { backend.setIdle(); }
+        catch (const std::exception& e) { std::fprintf(stderr, "Rokae startup failure Idle %s: %s\n", remote, e.what()); }
+        catch (...) { std::fprintf(stderr, "Rokae startup failure Idle %s: unknown exception\n", remote); }
+        try {
+            backend.powerOff();
+            if (!backend.confirmIdleAndOff()) throw std::runtime_error("Idle/off not confirmed");
+            std::fprintf(stderr, "Rokae startup failure cleanup %s: Idle/off confirmed\n", remote);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "Rokae startup failure cleanup %s: %s; physical state unconfirmed\n", remote, e.what());
+        } catch (...) {
+            std::fprintf(stderr, "Rokae startup failure cleanup %s: unknown exception; physical state unconfirmed\n", remote);
+        }
+    }
+    std::_Exit(EXIT_FAILURE);
+}
 
 int powerOff(const char* remote, const char* local) {
     // Exit without SDK destructors: even disconnect/destruction may hang. This
@@ -109,6 +218,7 @@ int watchdog(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 4 && std::string(argv[1]) == "--startup-reset") startupReset(argv[2], argv[3]);
         if (argc == 4 && std::string(argv[1]) == "--power-off") return powerOff(argv[2], argv[3]);
         if (argc >= 2 && std::string(argv[1]) == "--watchdog") std::_Exit(watchdog(argc, argv));
     } catch (const std::exception& e) {

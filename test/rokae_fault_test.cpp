@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 #include <future>
+#include "fake_startup_helper.h"
 
 namespace rokae_ros2_control {
 
@@ -16,6 +17,9 @@ public:
         return dynamic_cast<Ag2f90dGripper*>(hardware.gripper_.get());
     }
     static bool connected(const RokaeHardware& hardware) { return hardware.arm_robot_ != nullptr; }
+    static void startupHelper(RokaeHardware& hardware, const std::string& path) {
+        hardware.startup_reset_helper_path_ = path;
+    }
     static bool receiving(const RokaeHardware& hardware) { return hardware.state_receive_started_; }
     static bool active(const RokaeHardware& hardware) { return hardware.hardware_active_; }
     static bool faulted(const RokaeHardware& hardware) { return hardware.rt_control_faulted_; }
@@ -218,6 +222,37 @@ TEST_F(RokaeStartup, FailedRightActivationRollsBackLoadedAndActiveSiblings) {
     }
     EXPECT_TRUE(RokaeHardwareTestPeer::active(independent));
     EXPECT_FALSE(RokaeHardwareTestPeer::faulted(independent));
+}
+
+TEST_F(RokaeStartup, RefusedStartupResetRollsBackGroupBeforeCreatingNewSdkSession) {
+    FakeStartupHelper helper("exit 4");
+    RokaeHardware left, right, independent;
+    ASSERT_EQ(left.init(parameters("reset_left")), hardware_interface::CallbackReturn::SUCCESS);
+    ASSERT_EQ(right.init(parameters("reset_right")), hardware_interface::CallbackReturn::SUCCESS);
+    ASSERT_EQ(independent.init(parameters("reset_independent", false, "other_group")), hardware_interface::CallbackReturn::SUCCESS);
+    RokaeHardwareTestPeer::activateForTest(left);
+    RokaeHardwareTestPeer::activateForTest(independent);
+    RokaeHardwareTestPeer::startupHelper(right, helper.path());
+    EXPECT_EQ(right.on_activate(rclcpp_lifecycle::State{}), hardware_interface::CallbackReturn::ERROR);
+    for (auto* hardware : {&left, &right}) {
+        EXPECT_FALSE(RokaeHardwareTestPeer::connected(*hardware));
+        EXPECT_FALSE(RokaeHardwareTestPeer::receiving(*hardware));
+        EXPECT_FALSE(RokaeHardwareTestPeer::active(*hardware));
+        EXPECT_TRUE(RokaeHardwareTestPeer::faulted(*hardware));
+    }
+    EXPECT_TRUE(RokaeHardwareTestPeer::active(independent));
+    EXPECT_FALSE(RokaeHardwareTestPeer::faulted(independent));
+}
+
+TEST_F(RokaeStartup, MissingStartupHelperPreventsSdkConnectionAndRestart) {
+    RokaeHardware hardware;
+    ASSERT_EQ(hardware.init(parameters("missing_reset_helper")), hardware_interface::CallbackReturn::SUCCESS);
+    RokaeHardwareTestPeer::startupHelper(hardware, "/nonexistent/rokae-test-helper");
+    EXPECT_EQ(hardware.on_activate(rclcpp_lifecycle::State{}), hardware_interface::CallbackReturn::ERROR);
+    EXPECT_FALSE(RokaeHardwareTestPeer::connected(hardware));
+    EXPECT_FALSE(RokaeHardwareTestPeer::receiving(hardware));
+    EXPECT_TRUE(RokaeHardwareTestPeer::faulted(hardware));
+    EXPECT_EQ(hardware.on_activate(rclcpp_lifecycle::State{}), hardware_interface::CallbackReturn::ERROR);
 }
 
 TEST_F(RokaeStartup, ShutdownAndErrorJoinFinishedControlWorkerAndPreventRestart) {

@@ -1,4 +1,6 @@
 #include "shutdown_guard.h"
+#include "startup_reset.h"
+#include "bounded_processes.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -33,6 +35,24 @@ std::string helperPath() {
     std::_Exit(EXIT_FAILURE);
 }
 } // namespace
+
+StartupResetOutcome resetBeforeStartup(const ShutdownEndpoint& endpoint,
+                                       std::chrono::milliseconds timeout,
+                                       std::string executable) {
+    if (executable.empty()) executable = helperPath();
+    if (executable.empty()) return StartupResetOutcome::unavailable;
+    const auto attempts = runBoundedProcesses(
+        {{executable, "--startup-reset", endpoint.remote, endpoint.local}}, timeout);
+    const auto& result = attempts.front();
+    switch (result.outcome) {
+        case ProcessOutcome::succeeded: return StartupResetOutcome::complete;
+        case ProcessOutcome::timed_out: return StartupResetOutcome::timed_out;
+        case ProcessOutcome::spawn_failed: return StartupResetOutcome::unavailable;
+        case ProcessOutcome::failed:
+            return result.exit_code == kStartupResetRefused ? StartupResetOutcome::refused : StartupResetOutcome::failed;
+    }
+    return StartupResetOutcome::failed;
+}
 
 ShutdownGuard::ShutdownGuard(const std::vector<ShutdownEndpoint>& endpoints,
                              std::chrono::milliseconds timeout,

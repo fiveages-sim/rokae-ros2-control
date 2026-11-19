@@ -5,6 +5,7 @@
 #include "rokae_ros2_control/erg32_gripper.h"
 #include "rokae_ros2_control/linkerhand.h"
 #include "shutdown_guard.h"
+#include "startup_reset.h"
 #include <pluginlib/class_list_macros.hpp>
 #include <sstream>
 #include <iomanip>
@@ -1151,6 +1152,25 @@ namespace rokae_ros2_control {
 
     void RokaeHardware::initializeXCoreSDK() {
         try {
+            if (arm_robot_ || rt_controller_) {
+                throw std::runtime_error("Cannot initialize over a live SDK session");
+            }
+            RCLCPP_INFO(get_node()->get_logger(),
+                        "Resetting previous session for arm %s before creating the new realtime connection",
+                        arm_ip_.c_str());
+            const auto reset = detail::resetBeforeStartup(
+                {arm_ip_, local_ip_}, std::chrono::milliseconds(5000), startup_reset_helper_path_);
+            if (reset != detail::StartupResetOutcome::complete) {
+                const char* reason = reset == detail::StartupResetOutcome::refused ?
+                    "another operation is active; recovery refused without SDK destruction" :
+                    reset == detail::StartupResetOutcome::timed_out ?
+                    "startup reset timed out; controller state unconfirmed" :
+                    reset == detail::StartupResetOutcome::unavailable ?
+                    "startup reset helper unavailable" : "startup reset failed; controller state may be unconfirmed";
+                throw std::runtime_error(reason);
+            }
+            RCLCPP_INFO(get_node()->get_logger(), "Startup reset confirmed Idle and power-off for arm %s",
+                        arm_ip_.c_str());
             // 初始化机器人
             arm_robot_ = std::make_unique<rokae::xMateErProRobot>();
             arm_robot_->connectToRobot(arm_ip_, local_ip_);

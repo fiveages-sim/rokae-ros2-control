@@ -16,6 +16,7 @@ enum class ProcessOutcome { succeeded, failed, timed_out, spawn_failed };
 struct ProcessAttempt {
     pid_t pid{-1};
     ProcessOutcome outcome{ProcessOutcome::spawn_failed};
+    int exit_code{-1};
 };
 
 // Start every command before waiting on any of them. The shared deadline also
@@ -42,6 +43,7 @@ inline std::vector<ProcessAttempt> runBoundedProcesses(
             int status = 0;
             const auto result = waitpid(attempts[i].pid, &status, WNOHANG);
             if (result == attempts[i].pid || (result < 0 && errno == ECHILD)) {
+                if (result > 0 && WIFEXITED(status)) attempts[i].exit_code = WEXITSTATUS(status);
                 attempts[i].outcome = result > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 ?
                     ProcessOutcome::succeeded : ProcessOutcome::failed;
                 running[i] = false;

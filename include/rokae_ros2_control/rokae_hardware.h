@@ -153,6 +153,8 @@ namespace rokae_ros2_control {
         // xCoreSDK相关
         std::unique_ptr<rokae::xMateErProRobot> arm_robot_;
         std::shared_ptr<rokae::RtMotionControlCobot<7> > rt_controller_;
+        // Empty resolves the installed helper; tests inject an SDK-free child.
+        std::string startup_reset_helper_path_;
         rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_callback_handle_;
 
         // 实时控制线程
