@@ -76,8 +76,19 @@ the physical controller state unconfirmed; it is not reported as a successful
 power-off. This sequence does not change the pendant's RCI switch, clear alarms
 or authorize concurrent clients controlling the same arm.
 
-When resources are live, `rokae_shutdown_guard` supervises cleanup in a separate
-process/session. The normal cleanup budget is 3 seconds, including callback
+After successful startup reset, each arm starts an independent process-lifetime
+monitor before creating its new SDK connection or powering on. It runs in a
+separate session and watches both the owner pidfd and a close-on-exec socket.
+It ignores SIGPIPE so losing the ROS launch/terminal log reader cannot stop
+emergency power-off while it writes diagnostics.
+Owner death (including terminal SIGHUP, SIGKILL, a crash or `_Exit`) invokes
+emergency power-off even when no lifecycle cleanup callback ran. The running
+monitor has no elapsed-time deadline; it does not diagnose a live process hang
+or protect against the entire host/monitor losing power.
+
+On normal cleanup, a bounded group supervisor is armed before retiring the
+running monitors, so supervision covers the handoff. The normal cleanup budget
+is 3 seconds, including callback
 locks, SDK calls, joins and SDK destruction. An unresolved worker or session
 also triggers the emergency path immediately; cleanup does not return into
 unsafe destructors. The supervisor starts one fresh power-off process per
@@ -86,6 +97,11 @@ the controller-manager process using a pidfd, skipping all SDK/thread
 destructors. The supervisor also reacts if the controller process dies before
 reporting completion. It survives ROS launch signals sent to the original
 process group. This abnormal exit affects the entire controller process.
+
+Normal shutdown reads back both `OperationState::idle` and `PowerState::off`
+before logging success and releasing SDK sessions. A failed state confirmation
+still allows the other arm's power-off attempt, then invokes supervised
+emergency shutdown instead of treating an accepted request as verified power-off.
 
 Emergency power-off is best effort: a separate SDK connection may be rejected
 or time out. Success is logged only after reading back `PowerState::off`;

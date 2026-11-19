@@ -7,12 +7,19 @@
 #include <gtest/gtest.h>
 #include <future>
 #include "fake_startup_helper.h"
+#include "shutdown_guard.h"
 
 namespace rokae_ros2_control {
 
 // Exercise the fault path without creating a robot connection or issuing SDK commands.
 class RokaeHardwareTestPeer {
 public:
+    static void armRuntimeGuard(RokaeHardware& hardware) {
+        hardware.runtime_guard_ = std::make_unique<detail::ShutdownGuard>(
+            std::vector<detail::ShutdownEndpoint>{}, std::chrono::milliseconds(0),
+            std::chrono::milliseconds(100), SHUTDOWN_GUARD_EXECUTABLE);
+    }
+    static bool monitored(const RokaeHardware& hardware) { return hardware.runtime_guard_ != nullptr; }
     static Ag2f90dGripper* changingtekTool(RokaeHardware& hardware) {
         return dynamic_cast<Ag2f90dGripper*>(hardware.gripper_.get());
     }
@@ -253,6 +260,24 @@ TEST_F(RokaeStartup, MissingStartupHelperPreventsSdkConnectionAndRestart) {
     EXPECT_FALSE(RokaeHardwareTestPeer::receiving(hardware));
     EXPECT_TRUE(RokaeHardwareTestPeer::faulted(hardware));
     EXPECT_EQ(hardware.on_activate(rclcpp_lifecycle::State{}), hardware_interface::CallbackReturn::ERROR);
+}
+
+TEST_F(RokaeStartup, ShutdownHandsOffBothRuntimeMonitorsAndPreservesOtherGroups) {
+    RokaeHardware left, right, independent;
+    ASSERT_EQ(left.init(parameters("watched_left")), hardware_interface::CallbackReturn::SUCCESS);
+    ASSERT_EQ(right.init(parameters("watched_right")), hardware_interface::CallbackReturn::SUCCESS);
+    ASSERT_EQ(independent.init(parameters("watched_independent", false, "other_group")), hardware_interface::CallbackReturn::SUCCESS);
+    for (auto* hardware : {&left, &right, &independent}) {
+        RokaeHardwareTestPeer::armRuntimeGuard(*hardware);
+        ASSERT_TRUE(RokaeHardwareTestPeer::monitored(*hardware));
+    }
+    EXPECT_EQ(left.on_deactivate(rclcpp_lifecycle::State{}), hardware_interface::CallbackReturn::SUCCESS);
+    EXPECT_FALSE(RokaeHardwareTestPeer::monitored(left));
+    EXPECT_FALSE(RokaeHardwareTestPeer::monitored(right));
+    EXPECT_TRUE(RokaeHardwareTestPeer::monitored(independent));
+    EXPECT_EQ(right.on_shutdown(rclcpp_lifecycle::State{}), hardware_interface::CallbackReturn::SUCCESS);
+    EXPECT_EQ(independent.on_deactivate(rclcpp_lifecycle::State{}), hardware_interface::CallbackReturn::SUCCESS);
+    EXPECT_FALSE(RokaeHardwareTestPeer::monitored(independent));
 }
 
 TEST_F(RokaeStartup, ShutdownAndErrorJoinFinishedControlWorkerAndPreventRestart) {

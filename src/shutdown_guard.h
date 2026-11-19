@@ -13,6 +13,7 @@ struct ShutdownEndpoint {
 
 // A separate session supervises cleanup even if an SDK call or join blocks.
 // No SDK object or thread is shared with the emergency power-off processes.
+// timeout == 0 watches the parent's lifetime without a running-time deadline.
 class ShutdownGuard {
 public:
     explicit ShutdownGuard(const std::vector<ShutdownEndpoint>& endpoints,

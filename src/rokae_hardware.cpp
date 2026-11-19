@@ -224,6 +224,8 @@ namespace rokae_ros2_control {
         shutdownRobot(true);
     }
 
+    RokaeHardware::RokaeHardware() = default;
+
     RokaeHardware::~RokaeHardware() {
         unregisterStartupGroup();
         shutdownRobot();
@@ -1152,7 +1154,7 @@ namespace rokae_ros2_control {
 
     void RokaeHardware::initializeXCoreSDK() {
         try {
-            if (arm_robot_ || rt_controller_) {
+            if (arm_robot_ || rt_controller_ || runtime_guard_) {
                 throw std::runtime_error("Cannot initialize over a live SDK session");
             }
             RCLCPP_INFO(get_node()->get_logger(),
@@ -1171,6 +1173,11 @@ namespace rokae_ros2_control {
             }
             RCLCPP_INFO(get_node()->get_logger(), "Startup reset confirmed Idle and power-off for arm %s",
                         arm_ip_.c_str());
+            runtime_guard_ = std::make_unique<detail::ShutdownGuard>(
+                std::vector<detail::ShutdownEndpoint>{{arm_ip_, local_ip_}},
+                std::chrono::milliseconds(0));
+            RCLCPP_INFO(get_node()->get_logger(), "Runtime process watchdog armed before power-on for arm %s",
+                        arm_ip_.c_str());
             // 初始化机器人
             arm_robot_ = std::make_unique<rokae::xMateErProRobot>();
             arm_robot_->connectToRobot(arm_ip_, local_ip_);
@@ -1185,7 +1192,7 @@ namespace rokae_ros2_control {
             }
 
             // 设置运动控制模式为实时模式
-            arm_robot_->setRtNetworkTolerance(100, ec);
+            arm_robot_->setRtNetworkTolerance(20, ec);
             if (ec) throw std::runtime_error("Failed to set realtime network tolerance: " + ec.message());
             arm_robot_->setMotionControlMode(rokae::MotionControlMode::RtCommand, ec);
             if (ec) {
@@ -1364,8 +1371,8 @@ namespace rokae_ros2_control {
         std::vector<detail::ShutdownEndpoint> endpoints;
         bool needs_guard = false;
         for (auto* member : members) {
-            if (member->arm_robot_) endpoints.push_back({member->arm_ip_, member->local_ip_});
-            needs_guard = needs_guard || member->arm_robot_ || member->rt_controller_ ||
+            if (member->arm_robot_ || member->runtime_guard_) endpoints.push_back({member->arm_ip_, member->local_ip_});
+            needs_guard = needs_guard || member->runtime_guard_ || member->arm_robot_ || member->rt_controller_ ||
                 member->rt_control_thread_.joinable() ||
                 (member->gripper_ && !member->gripper_->communicationStopped());
         }
@@ -1373,6 +1380,10 @@ namespace rokae_ros2_control {
         // or joins. It uses copied IPs, never pointers into these SDK sessions.
         std::unique_ptr<detail::ShutdownGuard> watchdog;
         if (needs_guard) watchdog = std::make_unique<detail::ShutdownGuard>(endpoints);
+        // The group watchdog is already armed and has copied every endpoint.
+        // It now covers parent death as well as bounded shutdown, so retiring
+        // the running monitors does not open a window without supervision.
+        for (auto* member : members) member->runtime_guard_.reset();
 
         // Cancel realtime callbacks even when a parameter RPC is stuck and the
         // lifecycle thread cannot yet acquire that arm's parameter lock.
@@ -1421,6 +1432,7 @@ namespace rokae_ros2_control {
         // No arm is disconnected until all arms have attempted power-off.
         // Failed Idle/receive operations must not skip either arm's power-off.
         const bool producers_stopped = workers_stopped;
+        bool arms_confirmed_off = true;
         for (auto* member : members) {
             if (!member->arm_robot_) continue;
             if (producers_stopped && member->state_receive_started_) {
@@ -1430,25 +1442,40 @@ namespace rokae_ros2_control {
                     RCLCPP_INFO(member->get_node()->get_logger(), "Robot state receiving stopped");
                 })) workers_stopped = false;
             }
-            cleanup(member, "Set arm Idle", [member] {
+            const bool idle_requested = cleanup(member, "Set arm Idle", [member] {
                 std::error_code ec;
                 member->arm_robot_->setMotionControlMode(rokae::MotionControlMode::Idle, ec);
                 if (ec) throw std::runtime_error(ec.message());
             });
-            cleanup(member, "Power off arm", [member] {
+            const bool power_off_confirmed = cleanup(member, "Power off arm and verify state", [member] {
                 std::error_code ec;
                 member->arm_robot_->setPowerState(false, ec);
                 if (ec) throw std::runtime_error(ec.message());
-                RCLCPP_INFO(member->get_node()->get_logger(), "✅ Arm powered off");
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                for (;;) {
+                    const auto power = member->arm_robot_->powerState(ec);
+                    if (ec) throw std::runtime_error("powerState: " + ec.message());
+                    const auto operation = member->arm_robot_->operationState(ec);
+                    if (ec) throw std::runtime_error("operationState: " + ec.message());
+                    if (power == rokae::PowerState::off && operation == rokae::OperationState::idle) break;
+                    if (std::chrono::steady_clock::now() >= deadline) {
+                        throw std::runtime_error("Idle/power-off readback not confirmed: operation=" +
+                            std::to_string(static_cast<int>(operation)) + ", power=" +
+                            std::to_string(static_cast<int>(power)));
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+                RCLCPP_INFO(member->get_node()->get_logger(), "Arm Idle and power-off confirmed by readback");
             });
+            arms_confirmed_off = arms_confirmed_off && idle_requested && power_off_confirmed;
         }
 
         // Do not return into SDK/thread destructors with unresolved background
         // access. The supervisor gives emergency power-off a separate deadline
         // and then terminates this process without running any destructors.
-        if (!workers_stopped) {
+        if (!workers_stopped || !arms_confirmed_off) {
             RCLCPP_ERROR(get_node()->get_logger(),
-                         "Startup group '%s': background shutdown incomplete; invoking emergency exit",
+                         "Startup group '%s': shutdown/state verification incomplete; invoking emergency exit",
                          startup_group_.c_str());
             watchdog->fail();
         }

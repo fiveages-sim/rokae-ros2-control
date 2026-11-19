@@ -172,7 +172,7 @@ int watchdog(int argc, char** argv) {
     const pid_t parent = std::stoi(argv[3]);
     const int timeout_ms = std::stoi(argv[4]);
     const int emergency_ms = std::stoi(argv[5]);
-    if (parent != getppid() || timeout_ms <= 0 || emergency_ms <= 0) return EXIT_FAILURE;
+    if (parent != getppid() || timeout_ms < 0 || emergency_ms <= 0) return EXIT_FAILURE;
     // A pidfd prevents signalling an unrelated process after PID reuse.
     const int parent_fd = static_cast<int>(syscall(SYS_pidfd_open, parent, 0));
     if (parent_fd < 0) return EXIT_FAILURE;
@@ -182,18 +182,22 @@ int watchdog(int argc, char** argv) {
     if (send(channel, &ready, 1, MSG_NOSIGNAL) != 1) return EXIT_FAILURE;
     for (;;) {
         const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
-        if (remaining <= 0) break;
-        pollfd input{channel, POLLIN, 0};
-        const int rc = poll(&input, 1, static_cast<int>(remaining));
+        if (timeout_ms != 0 && remaining <= 0) break;
+        // Observe the pidfd too: an inherited socket in another process must
+        // never hide the death of the controller that actually owns the arm.
+        pollfd inputs[2]{{channel, POLLIN, 0}, {parent_fd, POLLIN, 0}};
+        const int rc = poll(inputs, 2, timeout_ms == 0 ? -1 : static_cast<int>(remaining));
         if (rc < 0 && errno == EINTR) continue;
         if (rc <= 0) break;
+        if (inputs[1].revents) break;
+        if (!inputs[0].revents) continue;
         char message = 0;
         const auto received = recv(channel, &message, 1, 0);
         if (received == 1 && message == 'D') return EXIT_SUCCESS;
         // Failure or EOF (e.g. parent crash) invokes emergency power-off too.
         break;
     }
-    std::fprintf(stderr, "Rokae shutdown incomplete/timed out; emergency power-off before process termination\n");
+    std::fprintf(stderr, "Rokae shutdown incomplete/timed out or owner process died; emergency power-off before process termination\n");
     std::vector<std::vector<std::string>> commands;
     for (int i = 6; i < argc; i += 2) {
         commands.push_back({argv[0], "--power-off", argv[i], argv[i + 1]});
@@ -217,6 +221,9 @@ int watchdog(int argc, char** argv) {
 } // namespace
 
 int main(int argc, char** argv) {
+    // ROS launch/terminal log readers can disappear with the controller. A
+    // failed diagnostic write must never kill the helper before power-off.
+    std::signal(SIGPIPE, SIG_IGN);
     try {
         if (argc == 4 && std::string(argv[1]) == "--startup-reset") startupReset(argv[2], argv[3]);
         if (argc == 4 && std::string(argv[1]) == "--power-off") return powerOff(argv[2], argv[3]);

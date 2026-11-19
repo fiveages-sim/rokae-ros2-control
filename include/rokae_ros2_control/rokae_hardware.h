@@ -20,6 +20,7 @@
 #include <mutex>
 
 namespace rokae_ros2_control {
+    namespace detail { class ShutdownGuard; }
     /**
      * @brief Rokae机器人的ROS2 Control硬件接口
      *
@@ -29,6 +30,7 @@ namespace rokae_ros2_control {
      */
     class RokaeHardware : public hardware_interface::SystemInterface {
     public:
+        RokaeHardware();
         ~RokaeHardware() override;
 
         /**
@@ -153,6 +155,9 @@ namespace rokae_ros2_control {
         // xCoreSDK相关
         std::unique_ptr<rokae::xMateErProRobot> arm_robot_;
         std::shared_ptr<rokae::RtMotionControlCobot<7> > rt_controller_;
+        // Armed before creating/powering the owned SDK session; shutdown hands
+        // supervision to the bounded group guard before disarming this monitor.
+        std::unique_ptr<detail::ShutdownGuard> runtime_guard_;
         // Empty resolves the installed helper; tests inject an SDK-free child.
         std::string startup_reset_helper_path_;
         rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_callback_handle_;
