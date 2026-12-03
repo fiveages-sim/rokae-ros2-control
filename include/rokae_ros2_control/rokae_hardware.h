@@ -10,9 +10,11 @@
 #include "rokae/robot.h"
 #include "rokae/motion_control_rt.h"
 #include "rokae_ros2_control/rokae_gripper_interface.h"
+#include "rokae_ros2_control/latest_frame.hpp"
 #include <memory>
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <string>
 #include <vector>
 #include <thread>
@@ -95,7 +97,6 @@ namespace rokae_ros2_control {
         std::vector<double> joint_position_commands_; // 关节位置命令（弧度）
         std::vector<double> joint_velocities_commands_; // 关节速度命令（弧度）
         std::vector<double> joint_efforts_commands_; // 关节力矩命令（牛顿）
-        std::vector<double> target_joint_position_commands_; // 最新上层位置命令（由1kHz滤波器跟踪）
         std::vector<std::string> joint_names_; // 关节名称列表
 
         // 夹爪控制
@@ -134,12 +135,27 @@ namespace rokae_ros2_control {
         double command_filter_max_acceleration_{30.0};
         double command_filter_max_jerk_{300.0};
 
-        // 命令插值相关（自适应硬件接口频率到1kHz实时控制的插值）
-        std::vector<double> prev_joint_position_commands_; // 上一次关节位置命令（用于插值）
-        std::vector<double> next_joint_position_commands_; // 下一次关节位置命令（用于插值）
-        std::vector<double> last_sent_joint_positions_; // 上一次实际下发的关节位置（在1kHz callback中记录）
-        double alpha_increment_; // 每次1kHz回调的alpha增量（在write中预计算：0.001 / hw_update_period_）
-        double interpolation_alpha_; // 插值系数（0.0到1.0，在controlLoop中自动累积，在write中重置）
+        using JointPositions = std::array<double, 7>;
+        struct PositionCommand {
+            JointPositions positions{};
+            std::uint64_t generation{0};
+        };
+        struct PositionReset {
+            PositionCommand command;
+            JointPositions velocities{};
+        };
+
+        // write() owns the command producer and the reset consumer. The SDK
+        // callback owns the command consumer and its filter state.
+        detail::LatestFrame<PositionCommand> position_commands_;
+        detail::LatestFrame<PositionCommand> position_resets_;
+        std::uint64_t write_generation_{0};
+        // Prepared outside the SDK callback under control_mode_mutex_.
+        PositionReset position_reset_;
+        void resetPositionTarget(const JointPositions &positions, const JointPositions &velocities = {});
+        void publishPositionCommand();
+        bool reseedPositionCommand(PositionCommand &target);
+        rokae::JointPosition buildPositionCommand(PositionCommand &target, bool &send_anchor);
 
         // 配置参数
         std::string arm_ip_; // 机械臂IP地址
@@ -173,7 +189,6 @@ namespace rokae_ros2_control {
         // Drain parameter callbacks before stopping or releasing their SDK session.
         std::mutex lifecycle_mutex_;
         std::mutex control_mode_mutex_;
-        std::mutex data_mutex_;
 
         // 状态接收相关
         std::atomic<bool> state_receive_started_{false};
@@ -183,13 +198,19 @@ namespace rokae_ros2_control {
             std::array<double, 7> efforts{};
             std::chrono::steady_clock::time_point updated_at{};
             bool valid{false};
+            std::uint64_t generation{0};
         };
-        // Only the SDK callback publishes realtime feedback. ROS read() and
-        // parameter callbacks copy a complete snapshot without calling updateRobotState().
+        // Activation seeds feedback before the SDK worker starts. read() is
+        // the only consumer and offers a copy to parameter callbacks.
+        detail::LatestFrame<StateSnapshot> feedback_;
+        StateSnapshot read_snapshot_;
+        static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+        std::atomic<std::uint64_t> feedback_generation_{0};
         std::mutex state_mutex_;
         StateSnapshot state_snapshot_;
         bool publishStateSnapshot(StateSnapshot snapshot);
         StateSnapshot stateSnapshot();
+        void invalidateFeedback();
 
         // xCoreSDK相关方法
         void initializeXCoreSDK();
@@ -224,10 +245,9 @@ namespace rokae_ros2_control {
 
         bool applyControlMode(const std::string &ctrl_mode);
 
-        bool syncPositionCommandsToCurrentState(const std::string &reason);
+        bool syncPositionCommandsToCurrentState(bool stopped_move);
 
-        void resetCommandFilters(const std::vector<double> &positions,
-                                 const std::array<double, 7> &velocities = {});
+        void resetCommandFilters(const PositionReset &reset);
 
         void bindThreadToCpu(std::thread &thread, int cpu_id, const std::string &thread_name);
     };

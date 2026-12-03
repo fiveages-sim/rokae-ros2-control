@@ -248,14 +248,8 @@ namespace rokae_ros2_control {
         joint_velocities_.resize(joint_count, 0.0);
         joint_efforts_.resize(joint_count, 0.0);
         joint_position_commands_.resize(joint_count, 0.0);
-        target_joint_position_commands_.resize(joint_count, 0.0);
 
         // 初始化插值相关变量
-        prev_joint_position_commands_.resize(joint_count, 0.0);
-        next_joint_position_commands_.resize(joint_count, 0.0);
-        last_sent_joint_positions_.resize(joint_count, 0.0);
-        alpha_increment_ = 1.0;
-        interpolation_alpha_ = 0.0; // 初始插值系数为0
 
         // 读取配置参数的辅助函数（直接从 params 读取）
         // 支持不同类型的参数读取，自动进行类型转换
@@ -433,6 +427,10 @@ namespace rokae_ros2_control {
         int arm_joint_count = joint_count;
         if (gripper_) {
             arm_joint_count = joint_count - static_cast<int>(gripper_->getJointCount());
+        }
+        if (arm_joint_count != static_cast<int>(JointPositions{}.size())) {
+            RCLCPP_ERROR(get_node()->get_logger(), "Expected seven Rokae arm joints, found %d", arm_joint_count);
+            return hardware_interface::CallbackReturn::ERROR;
         }
         arm_joint_count_ = static_cast<size_t>(arm_joint_count);
         command_filters_.assign(arm_joint_count_, DoubleSFilter{});
@@ -742,11 +740,10 @@ namespace rokae_ros2_control {
             }
         }
 
-        const bool switching_to_position = ctrl_mode_changed && next_ctrl_mode == "POSITION";
-        const bool restart_rt_move = rt_control_running_ && ctrl_mode_changed;
         std::unique_lock<std::mutex> control_mode_lock(control_mode_mutex_, std::defer_lock);
+        if (ctrl_mode_changed || joint_impedance_changed) control_mode_lock.lock();
+        const bool restart_rt_move = rt_control_running_ && ctrl_mode_changed;
         if (restart_rt_move) {
-            control_mode_lock.lock();
             rt_move_restart_requested_ = true;
             RCLCPP_INFO(get_node()->get_logger(),
                         "Stopping realtime move before applying Rokae ctrl_mode/joint_impedance change");
@@ -762,13 +759,13 @@ namespace rokae_ros2_control {
             }
         }
 
-        if (switching_to_position && hardware_active_) {
-            if (!syncPositionCommandsToCurrentState("switching ctrl_mode to POSITION")) {
+        if (ctrl_mode_changed && hardware_active_) {
+            if (!syncPositionCommandsToCurrentState(restart_rt_move)) {
                 // A move already stopped for this switch must not resume with
                 // the old commands after failing to obtain a current position.
                 if (restart_rt_move) latchRealtimeFault();
                 result.successful = false;
-                result.reason = "failed to sync position commands before switching to POSITION";
+                result.reason = "failed to sync position commands before switching control mode";
                 return result;
             }
         }
@@ -780,7 +777,7 @@ namespace rokae_ros2_control {
             RCLCPP_INFO(get_node()->get_logger(), "joint_impedance parameter updated");
         }
 
-        if (!applyControlMode(next_ctrl_mode)) {
+        if (ctrl_mode_changed && !applyControlMode(next_ctrl_mode)) {
             result.successful = false;
             result.reason = "failed to apply ctrl_mode";
             return result;
@@ -813,74 +810,94 @@ namespace rokae_ros2_control {
         return true;
     }
 
-    bool RokaeHardware::syncPositionCommandsToCurrentState(const std::string &reason) {
-        std::vector<double> current_positions(arm_joint_count_, 0.0);
-        std::array<double, 7> current_velocities{};
-        bool got_positions = false;
-        const auto snapshot = stateSnapshot();
-        const auto now = std::chrono::steady_clock::now();
-        if (snapshot.valid && snapshot.updated_at <= now &&
-            now - snapshot.updated_at <= kStateSnapshotMaxAge) {
-            for (size_t i = 0; i < arm_joint_count_; ++i) {
-                current_positions[i] = snapshot.positions[i];
+    bool RokaeHardware::syncPositionCommandsToCurrentState(bool stopped_move) {
+        if (!stopped_move) {
+            const auto snapshot = stateSnapshot();
+            const auto now = std::chrono::steady_clock::now();
+            if (snapshot.valid && snapshot.updated_at <= now &&
+                now - snapshot.updated_at <= kStateSnapshotMaxAge) {
+                resetPositionTarget(snapshot.positions, snapshot.velocities);
+                return true;
             }
-            current_velocities = snapshot.velocities;
-            got_positions = true;
         }
 
-        // stopMove() does not establish exclusive ownership of the SDK state
-        // receiver. A stale/missing snapshot falls back to an RPC, never to a
-        // second updateRobotState() call racing the realtime scheduler.
-        if (!got_positions && arm_robot_) {
+        // A cached frame may predate stopMove(), even if it is still fresh.
+        // Query the actual joint angles after stopping, through the non-RT
+        // RPC. The SDK scheduler owns the realtime state receiver.
+        if (arm_robot_) {
             std::error_code ec;
             try {
-                const auto joint_pos = arm_robot_->jointPos(ec);
-                if (!ec && joint_pos.size() == arm_joint_count_ &&
-                    std::all_of(joint_pos.begin(), joint_pos.end(),
-                                [](double q) { return std::isfinite(q); })) {
-                    for (size_t i = 0; i < arm_joint_count_; ++i) {
-                        current_positions[i] = joint_pos[i];
-                    }
-                    got_positions = true;
-                } else {
-                    RCLCPP_WARN(get_node()->get_logger(),
-                                "Invalid or unavailable jointPos while %s: %s",
-                                reason.c_str(), ec.message().c_str());
+                const auto positions = arm_robot_->jointPos(ec);
+                if (!ec && positions.size() == arm_joint_count_ &&
+                    std::all_of(positions.begin(), positions.end(),
+                                [](double value) { return std::isfinite(value); })) {
+                    JointPositions target;
+                    std::copy(positions.begin(), positions.end(), target.begin());
+                    resetPositionTarget(target);
+                    return true;
                 }
+                RCLCPP_ERROR(get_node()->get_logger(),
+                             "Invalid or unavailable jointPos during control mode switch: %s",
+                             ec.message().c_str());
             } catch (const std::exception &e) {
-                RCLCPP_WARN(get_node()->get_logger(),
-                            "jointPos threw while %s: %s", reason.c_str(), e.what());
+                RCLCPP_ERROR(get_node()->get_logger(), "jointPos failed during control mode switch: %s", e.what());
             }
         }
+        RCLCPP_ERROR(get_node()->get_logger(), "No current joint position available for control mode switch");
+        return false;
+    }
 
-        if (!got_positions) {
-            RCLCPP_ERROR(get_node()->get_logger(),
-                         "No fresh valid position available while %s", reason.c_str());
-            return false;
+    void RokaeHardware::resetPositionTarget(const JointPositions &positions, const JointPositions &velocities) {
+        position_reset_.command.positions = positions;
+        ++position_reset_.command.generation;
+        position_reset_.velocities = velocities;
+        position_resets_.publish(position_reset_.command);
+    }
+
+    void RokaeHardware::publishPositionCommand() {
+        PositionCommand command;
+        if (position_resets_.take(command)) {
+            // Discard commands left in the ROS interfaces by the previous move.
+            // Only the controller-manager thread updates these interfaces.
+            std::copy(command.positions.begin(), command.positions.end(), joint_position_commands_.begin());
+            write_generation_ = command.generation;
+        } else {
+            std::copy_n(joint_position_commands_.begin(), arm_joint_count_, command.positions.begin());
+            command.generation = write_generation_;
         }
+        position_commands_.publish(command);
+    }
 
-        std::lock_guard<std::mutex> lock(data_mutex_);
-        for (size_t i = 0; i < arm_joint_count_ && i < joint_position_commands_.size(); ++i) {
-            joint_position_commands_[i] = current_positions[i];
-            target_joint_position_commands_[i] = current_positions[i];
-            prev_joint_position_commands_[i] = current_positions[i];
-            next_joint_position_commands_[i] = current_positions[i];
-            last_sent_joint_positions_[i] = current_positions[i];
-        }
-        interpolation_alpha_ = 0.0;
-        resetCommandFilters(last_sent_joint_positions_, current_velocities);
-
-        RCLCPP_INFO(get_node()->get_logger(),
-                    "Synced position commands to current state while %s", reason.c_str());
+    bool RokaeHardware::reseedPositionCommand(PositionCommand &target) {
+        if (target.generation == position_reset_.command.generation) return false;
+        target = position_reset_.command;
+        resetCommandFilters(position_reset_);
         return true;
     }
 
-    void RokaeHardware::resetCommandFilters(
-        const std::vector<double> &positions, const std::array<double, 7> &velocities) {
-        const size_t count = std::min(command_filters_.size(), positions.size());
-        for (size_t i = 0; i < count; ++i) {
-            const double velocity = i < velocities.size() ? velocities[i] : 0.0;
-            command_filters_[i].reset(positions[i], velocity, 0.0);
+    rokae::JointPosition RokaeHardware::buildPositionCommand(PositionCommand &target, bool &send_anchor) {
+        rokae::JointPosition command(arm_joint_count_);
+        if (send_anchor) {
+            // The first command in a newly seeded move is the measured pose,
+            // even if ROS has already published a newer target.
+            std::copy(target.positions.begin(), target.positions.end(), command.joints.begin());
+            send_anchor = false;
+            return command;
+        }
+
+        PositionCommand next;
+        if (position_commands_.take(next) && next.generation == target.generation) target = next;
+        for (size_t i = 0; i < arm_joint_count_; ++i) {
+            command.joints[i] = use_double_s_filter_
+                ? command_filters_[i].updateTo(target.positions[i])
+                : target.positions[i];
+        }
+        return command;
+    }
+
+    void RokaeHardware::resetCommandFilters(const PositionReset &reset) {
+        for (size_t i = 0; i < command_filters_.size(); ++i) {
+            command_filters_[i].reset(reset.command.positions[i], reset.velocities[i], 0.0);
         }
     }
 
@@ -894,14 +911,21 @@ namespace rokae_ros2_control {
         }
         snapshot.updated_at = std::chrono::steady_clock::now();
         snapshot.valid = true;
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        state_snapshot_ = snapshot;
+        snapshot.generation = feedback_generation_.load(std::memory_order_acquire);
+        feedback_.publish(snapshot);
         return true;
     }
 
     RokaeHardware::StateSnapshot RokaeHardware::stateSnapshot() {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        return state_snapshot_;
+        if (state_snapshot_.generation == feedback_generation_.load(std::memory_order_acquire)) {
+            return state_snapshot_;
+        }
+        return {};
+    }
+
+    void RokaeHardware::invalidateFeedback() {
+        feedback_generation_.fetch_add(1, std::memory_order_release);
     }
 
     hardware_interface::CallbackReturn
@@ -948,16 +972,12 @@ namespace rokae_ros2_control {
                     joint_velocities_[i] = 0.0;
                     joint_efforts_[i] = 0.0;
                     joint_position_commands_[i] = current_pos[i];
-                    target_joint_position_commands_[i] = current_pos[i];
-                    // 初始化插值命令为当前位置
-                    prev_joint_position_commands_[i] = current_pos[i];
-                    next_joint_position_commands_[i] = current_pos[i];
-                    last_sent_joint_positions_[i] = current_pos[i];
                 }
                 publishStateSnapshot(initial_state);
-                // 插值相关变量会在第一次write调用时初始化
-                interpolation_alpha_ = 0.0;
-                resetCommandFilters(last_sent_joint_positions_);
+                {
+                    std::lock_guard<std::mutex> lock(control_mode_mutex_);
+                    resetPositionTarget(initial_state.positions);
+                }
 
                 // 打印初始位置（动态格式化）
                 std::stringstream ss;
@@ -1094,13 +1114,16 @@ namespace rokae_ros2_control {
 
         // No SDK calls here: startup and realtime feedback use the same
         // coherent snapshot, independently of the lifetime of arm_robot_.
-        const auto snapshot = stateSnapshot();
-        if (snapshot.valid) {
+        feedback_.take(read_snapshot_);
+        if (read_snapshot_.valid &&
+            read_snapshot_.generation == feedback_generation_.load(std::memory_order_acquire)) {
             for (size_t i = 0; i < arm_joint_count_; ++i) {
-                joint_positions_[i] = snapshot.positions[i];
-                joint_velocities_[i] = snapshot.velocities[i];
-                joint_efforts_[i] = snapshot.efforts[i];
+                joint_positions_[i] = read_snapshot_.positions[i];
+                joint_velocities_[i] = read_snapshot_.velocities[i];
+                joint_efforts_[i] = read_snapshot_.efforts[i];
             }
+            std::unique_lock<std::mutex> lock(state_mutex_, std::try_to_lock);
+            if (lock.owns_lock()) state_snapshot_ = read_snapshot_;
         }
 
         // 夹爪状态读取：定期读取（降低读取频率以减少Modbus负载）
@@ -1128,16 +1151,7 @@ namespace rokae_ros2_control {
         }
         if (rt_control_faulted_) return hardware_interface::return_type::ERROR;
 
-        {
-            std::lock_guard<std::mutex> lock(data_mutex_);
-            if (target_joint_position_commands_.size() != joint_position_commands_.size()) {
-                target_joint_position_commands_.resize(joint_position_commands_.size(), 0.0);
-            }
-
-            for (size_t i = 0; i < joint_position_commands_.size(); ++i) {
-                target_joint_position_commands_[i] = joint_position_commands_[i];
-            }
-        }
+        publishPositionCommand();
 
         // 夹爪控制：检测命令变化并发送
         if (gripper_ && gripper_->isInitialized()) {
@@ -1226,10 +1240,7 @@ namespace rokae_ros2_control {
             rt_control_running_ = false;
             rt_move_restart_requested_ = false;
             state_receive_started_ = false;
-            {
-                std::lock_guard<std::mutex> lock(state_mutex_);
-                state_snapshot_ = {};
-            }
+            invalidateFeedback();
 
             // 启动状态接收
             try {
@@ -1419,8 +1430,7 @@ namespace rokae_ros2_control {
                 if (!member->stopRealtimeControl()) success = false;
             });
             if (member->rt_control_thread_.joinable()) workers_stopped = false;
-            std::lock_guard<std::mutex> state_lock(member->state_mutex_);
-            member->state_snapshot_ = {};
+            member->invalidateFeedback();
         }
         for (auto* member : members) {
             if (member->gripper_) {
@@ -1506,10 +1516,13 @@ namespace rokae_ros2_control {
 
     void RokaeHardware::controlLoop() {
         try {
-            // 设置控制回调（1kHz执行）
-            const std::function callback = [this] {
+            PositionCommand target;
+            bool send_anchor = false;
+            // startLoop(true) runs one move to completion before target and
+            // filters can be reseeded for the next move.
+            const std::function callback = [this, &target, &send_anchor] {
                 // The SDK already updated this frame before entering the callback.
-                // Read into local storage; never hold the snapshot lock across SDK calls.
+                // Publish a complete frame without waiting for the ROS reader.
                 StateSnapshot snapshot;
                 if (arm_robot_->getStateData(rokae::RtSupportedFields::jointPos_m, snapshot.positions) != 0 ||
                     arm_robot_->getStateData(rokae::RtSupportedFields::jointVel_m, snapshot.velocities) != 0 ||
@@ -1518,36 +1531,11 @@ namespace rokae_ros2_control {
                     throw std::runtime_error("Invalid or incomplete realtime state frame");
                 }
 
-                std::vector<double> command_positions;
-                {
-                    std::lock_guard<std::mutex> lock(data_mutex_);
-                    if (target_joint_position_commands_.size() < arm_joint_count_) {
-                        target_joint_position_commands_.resize(arm_joint_count_, 0.0);
-                    }
+                auto command = buildPositionCommand(target, send_anchor);
 
-                    if (use_double_s_filter_) {
-                        for (size_t i = 0; i < arm_joint_count_ &&
-                                           i < command_filters_.size() &&
-                                           i < target_joint_position_commands_.size(); ++i) {
-                            last_sent_joint_positions_[i] =
-                                command_filters_[i].updateTo(target_joint_position_commands_[i]);
-                        }
-                    } else {
-                        for (size_t i = 0; i < arm_joint_count_ &&
-                                           i < target_joint_position_commands_.size(); ++i) {
-                            last_sent_joint_positions_[i] = target_joint_position_commands_[i];
-                        }
-                    }
-
-                    command_positions.assign(
-                        last_sent_joint_positions_.begin(),
-                        last_sent_joint_positions_.begin() + static_cast<std::ptrdiff_t>(arm_joint_count_));
-                }
-
-                rokae::JointPosition command(command_positions);
-                // Covers cancellation between the startLoop guard and entering the
-                // SDK scheduler, so a late scheduler cannot send an endless hold.
-                if (!hardware_active_ || !rt_control_running_ || rt_control_faulted_) command.setFinished();
+                // A switch or shutdown may race with entry into startLoop().
+                if (!hardware_active_ || !rt_control_running_ ||
+                    rt_control_faulted_ || rt_move_restart_requested_) command.setFinished();
                 return command;
             };
 
@@ -1557,6 +1545,7 @@ namespace rokae_ros2_control {
                 {
                     std::lock_guard<std::mutex> lock(control_mode_mutex_);
                     rt_move_restart_requested_ = false;
+                    if (reseedPositionCommand(target)) send_anchor = true;
 
                     const auto start_move_for_current_mode = [this]() {
                         // 根据配置选择控制模式

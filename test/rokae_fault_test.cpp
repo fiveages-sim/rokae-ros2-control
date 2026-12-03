@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 #include <future>
+#include <string_view>
 #include "fake_startup_helper.h"
 #include "shutdown_guard.h"
 
@@ -48,8 +49,16 @@ public:
     static const auto& velocities(const RokaeHardware& hardware) { return hardware.joint_velocities_; }
     static const auto& efforts(const RokaeHardware& hardware) { return hardware.joint_efforts_; }
     static const auto& commands(const RokaeHardware& hardware) { return hardware.joint_position_commands_; }
-    static const auto& targets(const RokaeHardware& hardware) { return hardware.target_joint_position_commands_; }
-    static const auto& sent(const RokaeHardware& hardware) { return hardware.last_sent_joint_positions_; }
+    using Command = RokaeHardware::PositionCommand;
+    static void setCommands(RokaeHardware& hardware, double position) {
+        std::fill(hardware.joint_position_commands_.begin(), hardware.joint_position_commands_.end(), position);
+    }
+    static bool reseed(RokaeHardware& hardware, Command& target) {
+        return hardware.reseedPositionCommand(target);
+    }
+    static rokae::JointPosition nextCommand(RokaeHardware& hardware, Command& target, bool& send_anchor) {
+        return hardware.buildPositionCommand(target, send_anchor);
+    }
     static const auto& filters(const RokaeHardware& hardware) { return hardware.command_filters_; }
     static void rollback(RokaeHardware& hardware) { hardware.rollbackStartupGroup(); }
     static void installTool(RokaeHardware& hardware, std::unique_ptr<RokaeGripperInterface> tool) {
@@ -286,6 +295,9 @@ TEST_F(RokaeStartup, ShutdownAndErrorJoinFinishedControlWorkerAndPreventRestart)
     RokaeHardwareTestPeer::activateForTest(hardware);
     RokaeHardwareTestPeer::Snapshot state;
     ASSERT_TRUE(RokaeHardwareTestPeer::publish(hardware, state));
+    ASSERT_EQ(hardware.read(rclcpp::Time{}, rclcpp::Duration::from_seconds(0.002)),
+              hardware_interface::return_type::OK);
+    ASSERT_TRUE(RokaeHardwareTestPeer::snapshot(hardware).valid);
     RokaeHardwareTestPeer::finishedControlWorker(hardware);
     EXPECT_EQ(hardware.on_shutdown(rclcpp_lifecycle::State{}), hardware_interface::CallbackReturn::SUCCESS);
     EXPECT_FALSE(RokaeHardwareTestPeer::joinable(hardware));
@@ -324,6 +336,8 @@ TEST_F(RokaeStartup, NonFiniteFeedbackCannotReplaceTheLastCompleteSnapshot) {
     RokaeHardwareTestPeer::Snapshot state;
     state.positions.fill(0.1);
     ASSERT_TRUE(RokaeHardwareTestPeer::publish(hardware, state));
+    ASSERT_EQ(hardware.read(rclcpp::Time{}, rclcpp::Duration::from_seconds(0.002)),
+              hardware_interface::return_type::OK);
     for (int field = 0; field < 3; ++field) {
         auto bad = state;
         auto& values = field == 0 ? bad.positions : field == 1 ? bad.velocities : bad.efforts;
@@ -363,61 +377,97 @@ TEST_F(RokaeStartup, ConcurrentFeedbackAndReadKeepPositionVelocityAndEffortCoher
     producer.join();
 }
 
-TEST_F(RokaeStartup, PositionModeUsesFreshSnapshotToSyncCommandsAndFiltersWithoutSdkConnection) {
+class RokaeModeSwitch : public RokaeStartup, public ::testing::WithParamInterface<const char*> {
+protected:
+    const char* initialMode() const {
+        return std::string_view(GetParam()) == "POSITION" ? "JOINT_IMPEDANCE" : "POSITION";
+    }
+};
+
+INSTANTIATE_TEST_SUITE_P(BothModes, RokaeModeSwitch, ::testing::Values("POSITION", "JOINT_IMPEDANCE"));
+
+TEST_P(RokaeModeSwitch, StartsAtMeasuredPositionAndDiscardsPreviousTargets) {
     RokaeHardware hardware;
     auto p = parameters("position_sync");
-    p.hardware_info.hardware_parameters["ctrl_mode"] = "JOINT_IMPEDANCE";
+    p.hardware_info.hardware_parameters["ctrl_mode"] = initialMode();
     ASSERT_EQ(hardware.init(p), hardware_interface::CallbackReturn::SUCCESS);
     RokaeHardwareTestPeer::Snapshot state;
     state.positions.fill(0.15);
     state.velocities.fill(0.05);
     ASSERT_TRUE(RokaeHardwareTestPeer::publish(hardware, state));
+    const auto period = rclcpp::Duration::from_seconds(0.002);
+    ASSERT_EQ(hardware.read(rclcpp::Time{}, period), hardware_interface::return_type::OK);
     RokaeHardwareTestPeer::activateForTest(hardware);
+    RokaeHardwareTestPeer::setCommands(hardware, 0.9);
+    ASSERT_EQ(hardware.write(rclcpp::Time{}, period), hardware_interface::return_type::OK);
+
     const auto change = hardware.get_node()->set_parameters_atomically({
-        rclcpp::Parameter("ctrl_mode", "POSITION")});
+        rclcpp::Parameter("ctrl_mode", GetParam())});
     ASSERT_TRUE(change.successful) << change.reason;
+    EXPECT_EQ(hardware.get_node()->get_parameter("ctrl_mode").as_string(), GetParam());
+    RokaeHardwareTestPeer::Command target;
+    bool send_anchor = RokaeHardwareTestPeer::reseed(hardware, target);
+    ASSERT_TRUE(send_anchor);
+    EXPECT_EQ(target.positions, state.positions);
     for (size_t i = 0; i < 7; ++i) {
-        EXPECT_DOUBLE_EQ(RokaeHardwareTestPeer::commands(hardware)[i], state.positions[i]);
-        EXPECT_DOUBLE_EQ(RokaeHardwareTestPeer::targets(hardware)[i], state.positions[i]);
-        EXPECT_DOUBLE_EQ(RokaeHardwareTestPeer::sent(hardware)[i], state.positions[i]);
         EXPECT_DOUBLE_EQ(RokaeHardwareTestPeer::filters(hardware)[i].q, state.positions[i]);
         EXPECT_DOUBLE_EQ(RokaeHardwareTestPeer::filters(hardware)[i].qd, state.velocities[i]);
     }
-    EXPECT_FALSE(RokaeHardwareTestPeer::connected(hardware));
+
+    // The first command is the measured pose. The old queued frame also
+    // cannot become the target on the following SDK callback.
+    const std::vector<double> measured(state.positions.begin(), state.positions.end());
+    EXPECT_EQ(RokaeHardwareTestPeer::nextCommand(hardware, target, send_anchor).joints, measured);
+    RokaeHardwareTestPeer::nextCommand(hardware, target, send_anchor);
+    EXPECT_EQ(target.positions, state.positions);
+
+    ASSERT_EQ(hardware.write(rclcpp::Time{}, period), hardware_interface::return_type::OK);
+    EXPECT_EQ(RokaeHardwareTestPeer::commands(hardware), measured);
+    RokaeHardwareTestPeer::setCommands(hardware, 0.2);
+    ASSERT_EQ(hardware.write(rclcpp::Time{}, period), hardware_interface::return_type::OK);
+    RokaeHardwareTestPeer::nextCommand(hardware, target, send_anchor);
+    EXPECT_EQ(target.positions, (std::array<double, 7>{0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2}));
 }
 
-TEST_F(RokaeStartup, StaleOrMissingStateRejectsPositionSwitchWithoutChangingCommands) {
+TEST_P(RokaeModeSwitch, StaleOrMissingStateRejectsSwitchWithoutChangingCommands) {
     for (const bool stale : {false, true}) {
         RokaeHardware hardware;
         auto p = parameters("stale_sync");
-        p.hardware_info.hardware_parameters["ctrl_mode"] = "JOINT_IMPEDANCE";
+        p.hardware_info.hardware_parameters["ctrl_mode"] = initialMode();
         ASSERT_EQ(hardware.init(p), hardware_interface::CallbackReturn::SUCCESS);
         if (stale) {
             RokaeHardwareTestPeer::Snapshot state;
             state.positions.fill(0.15);
             ASSERT_TRUE(RokaeHardwareTestPeer::publish(hardware, state));
+            ASSERT_EQ(hardware.read(rclcpp::Time{}, rclcpp::Duration::from_seconds(0.002)),
+                      hardware_interface::return_type::OK);
             RokaeHardwareTestPeer::ageState(hardware, std::chrono::seconds(1));
         }
         RokaeHardwareTestPeer::activateForTest(hardware);
         const auto previous = RokaeHardwareTestPeer::commands(hardware);
         const auto result = hardware.get_node()->set_parameters_atomically({
-            rclcpp::Parameter("ctrl_mode", "POSITION")});
+            rclcpp::Parameter("ctrl_mode", GetParam())});
         EXPECT_FALSE(result.successful);
-        EXPECT_EQ(hardware.get_node()->get_parameter("ctrl_mode").as_string(), "JOINT_IMPEDANCE");
+        EXPECT_EQ(hardware.get_node()->get_parameter("ctrl_mode").as_string(), initialMode());
         EXPECT_EQ(RokaeHardwareTestPeer::commands(hardware), previous);
         EXPECT_FALSE(RokaeHardwareTestPeer::connected(hardware));
     }
 }
 
-TEST_F(RokaeStartup, FailedPositionSyncAfterMoveStopCannotResumeOldCommands) {
+TEST_P(RokaeModeSwitch, FailedSyncAfterMoveStopCannotResumeOldCommands) {
     RokaeHardware hardware;
     auto p = parameters("failed_running_sync");
-    p.hardware_info.hardware_parameters["ctrl_mode"] = "JOINT_IMPEDANCE";
+    p.hardware_info.hardware_parameters["ctrl_mode"] = initialMode();
     ASSERT_EQ(hardware.init(p), hardware_interface::CallbackReturn::SUCCESS);
+    RokaeHardwareTestPeer::Snapshot state;
+    state.positions.fill(0.15);
+    ASSERT_TRUE(RokaeHardwareTestPeer::publish(hardware, state));
+    ASSERT_EQ(hardware.read(rclcpp::Time{}, rclcpp::Duration::from_seconds(0.002)),
+              hardware_interface::return_type::OK);
     RokaeHardwareTestPeer::activateForTest(hardware);
     RokaeHardwareTestPeer::setRunning(hardware, true);
     const auto result = hardware.get_node()->set_parameters_atomically({
-        rclcpp::Parameter("ctrl_mode", "POSITION")});
+        rclcpp::Parameter("ctrl_mode", GetParam())});
     EXPECT_FALSE(result.successful);
     EXPECT_TRUE(RokaeHardwareTestPeer::faulted(hardware));
     EXPECT_FALSE(RokaeHardwareTestPeer::running(hardware));
@@ -481,6 +531,9 @@ TEST_F(RokaeStartup, DeactivationCancelsAndJoinsBothArmsBeforeStoppingAnyTool) {
         RokaeHardwareTestPeer::activateForTest(*arm);
         RokaeHardwareTestPeer::Snapshot state;
         ASSERT_TRUE(RokaeHardwareTestPeer::publish(*arm, state));
+        ASSERT_EQ(arm->read(rclcpp::Time{}, rclcpp::Duration::from_seconds(0.002)),
+                  hardware_interface::return_type::OK);
+        ASSERT_TRUE(RokaeHardwareTestPeer::snapshot(*arm).valid);
         RokaeHardwareTestPeer::finishedControlWorker(*arm);
     }
     std::vector<std::string> stopped;
