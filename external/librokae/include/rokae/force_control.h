@@ -175,7 +175,7 @@ namespace rokae {
 
    /**
     * @brief 启动/关闭力控模块保护监控。
-    * 设置监控参数后，不立即生效，调用fcMonitor(true)后开始生效，并且一直保持，直到调用fcMotion(false)后结束。
+    * 设置监控参数后，不立即生效，调用fcMonitor(true)后开始生效，并且一直保持，直到调用fcMonitor(false)后结束。
     * 结束后保护阈值恢复成默认值，即仍然会有保护效果，关闭监控后不再是用户设置的参数。
     * @param[in] enable true - 打开 | false - 关闭
     * @param[out] ec 错误码

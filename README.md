@@ -22,6 +22,17 @@ cd ~/ros2_ws
 colcon build --packages-up-to rokae_ros2_control --symlink-install
 ```
 
+### Bundled xCore SDK
+
+The driver and `rokae_shutdown_guard` statically link xCore SDK
+`0.7.1.ar_14`. The Linux x86_64 and aarch64 bundles include the matching
+xMateModel, Placo, Orocos KDL and g3log archives; zlib is a system dependency.
+The bundled `libplaco_all.a` and `libxCoreSDK.so.0.7.1` omit upstream debug
+info. Updating the SDK requires rebuilding both targets with the matching
+headers; replacing the shared SDK library alone does not update the plugin.
+The driver still uses the 1 ms joint position / joint impedance callbacks
+and does not enable ServoJ.
+
 ### Real-time state ownership
 
 The SDK receives state at a configured 1 ms interval. With

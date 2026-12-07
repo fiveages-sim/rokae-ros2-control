@@ -19,7 +19,7 @@ find_package(rclcpp_lifecycle REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(EIGEN3 REQUIRED eigen3)
-pkg_check_modules(OROCOS_KDL REQUIRED orocos-kdl)
+find_package(ZLIB REQUIRED)
 
 # Create library
 add_library(${PROJECT_NAME} SHARED
@@ -37,7 +37,6 @@ target_include_directories(${PROJECT_NAME} PUBLIC
         PRIVATE src
         PRIVATE external/librokae/include
         PRIVATE ${EIGEN3_INCLUDE_DIRS}
-        PRIVATE ${OROCOS_KDL_INCLUDE_DIRS}
 )
 
 # Detect architecture and set library path
@@ -47,27 +46,32 @@ else()
     set(ROKAE_LIB_DIR "x86_64")
 endif()
 
-# Link librokae libraries (v0.7.1.ar_9)
+# xCore SDK 0.7.1.ar_14: static Linux dependencies, shared by the plugin and guard.
+set(ROKAE_SDK_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/librokae/lib/Linux/${ROKAE_LIB_DIR}")
+set(ROKAE_SDK_LINK_LIBRARIES
+        "${ROKAE_SDK_LIB_DIR}/libxCoreSDK.a"
+        -Wl,--start-group
+        "${ROKAE_SDK_LIB_DIR}/libplaco_all.a"
+        "${ROKAE_SDK_LIB_DIR}/libxMateModel.a"
+        "${ROKAE_SDK_LIB_DIR}/liborocos-kdl.a"
+        "${ROKAE_SDK_LIB_DIR}/libg3log.a"
+        -Wl,--end-group
+        pthread
+        rt
+        ${CMAKE_DL_LIBS}
+        ZLIB::ZLIB
+)
 target_link_libraries(${PROJECT_NAME} PUBLIC
         ${hardware_interface_TARGETS}
         ${rclcpp_TARGETS}
         ${rclcpp_lifecycle_TARGETS}
         ${pluginlib_TARGETS}
-        ${CMAKE_CURRENT_SOURCE_DIR}/external/librokae/lib/Linux/${ROKAE_LIB_DIR}/libxCoreSDK.a
-        ${CMAKE_CURRENT_SOURCE_DIR}/external/librokae/lib/Linux/${ROKAE_LIB_DIR}/libxMateModel.a
-        ${EIGEN3_LIBRARIES}
-        ${OROCOS_KDL_LIBRARIES}
-        pthread
-        rt
-        ${CMAKE_DL_LIBS}
+        PRIVATE ${ROKAE_SDK_LINK_LIBRARIES}
 )
 
 add_executable(rokae_shutdown_guard src/shutdown_guard_main.cpp)
 target_include_directories(rokae_shutdown_guard PRIVATE external/librokae/include ${EIGEN3_INCLUDE_DIRS})
-target_link_libraries(rokae_shutdown_guard PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/external/librokae/lib/Linux/${ROKAE_LIB_DIR}/libxCoreSDK.a
-        ${CMAKE_CURRENT_SOURCE_DIR}/external/librokae/lib/Linux/${ROKAE_LIB_DIR}/libxMateModel.a
-        pthread rt)
+target_link_libraries(rokae_shutdown_guard PRIVATE ${ROKAE_SDK_LINK_LIBRARIES})
 install(TARGETS rokae_shutdown_guard RUNTIME DESTINATION lib/${PROJECT_NAME})
 add_dependencies(${PROJECT_NAME} rokae_shutdown_guard)
 

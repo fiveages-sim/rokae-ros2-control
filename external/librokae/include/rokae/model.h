@@ -327,6 +327,41 @@ namespace rokae {
     */
    std::array<double, DoF> getCoriolisVector(const std::array<double, DoF> &jntPos, const std::array<double, DoF> &jntVel);
 
+   /**
+    * @brief 适用于遥操作逆解(优先保证有解可用，保证遥操作过程平滑)
+    * @param[in] cartPos 法兰/工具相对基座的 4x4 位姿，行优先
+    * @param[in] elbow 臂角目标 [rad]（传入三轴期望到达的关节角，通过三轴角度约束避免姿态诡异）
+    * @param[in] jntInit 参考关节角 [rad]
+    * @param[out] jntPos 逆解关节角 [rad]
+    * @return 0 成功；-1 未初始化/非正确机型 或 DoF≠7；-91/-92/-93 硬约束失败
+    * @note 逆解结果按关节位置限位限制。逆解暂不支持 6/7 轴耦合，安全限位停止是单轴保护
+    *       （下个版本支持耦合保护）：摇操前需把 J6/J7 限位收紧到 ±55°
+    *       （见 setTeleJointLimits()），否则摇操容易冲出安全限位。
+    */
+   int getTeleJointPos(const std::array<double, 16> &cartPos,
+                       double elbow,
+                       const std::array<double, DoF> &jntInit,
+                       std::array<double, DoF> &jntPos);
+
+   /**
+    * @brief 设置 getTeleJointPos 逆解的关节位置硬限位
+    * @param[in] lower 各轴下界 [rad]
+    * @param[in] upper 各轴上界 [rad]
+    * @return true 设置成功；false 参数非法或当前机型不支持遥操作逆解
+    * @note 调用后 getTeleJointPos 关节硬约束使用本接口传入值；未调用则使用控制器下发的默认限位。
+    *       仅影响 getTeleJointPos，不影响其它正逆解/动力学模型限位。
+    * @note 摇操场景应把 J6/J7 收紧到 ±55°：逆解暂不支持 6/7 轴耦合，安全限位停止是
+    *       单轴保护（下个版本支持耦合保护），用默认全行程解出的点容易摇操出安全限位。
+    */
+   bool setTeleJointLimits(const std::array<double, DoF> &lower,
+                           const std::array<double, DoF> &upper);
+
+   /**
+    * @brief 清除 getTeleJointPos 自定义关节限位，恢复为控制器默认值
+    * @return true 恢复成功；false 当前机型不支持
+    */
+   bool clearTeleJointLimits();
+
   XCORESDK_DECLARE_IMPLD
  };
 
