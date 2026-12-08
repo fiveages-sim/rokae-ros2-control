@@ -199,7 +199,6 @@ namespace rokae_ros2_control {
             std::chrono::steady_clock::time_point received;
         };
         Eigen::Quaterniond gravity_mount_{Eigen::Quaterniond::Identity()};
-        std::string gravity_frame_;
         std::optional<GravitySample> gravity_sample_;
         std::optional<Eigen::Quaterniond> gravity_applied_;
         std::chrono::steady_clock::time_point gravity_last_send_{};

@@ -475,12 +475,10 @@ namespace rokae_ros2_control {
             std::string extra;
             std::istringstream mount_config(
                 get_hardware_parameter("gravity_mount_rpy", std::string{}));
-            gravity_frame_ = get_hardware_parameter("gravity_reference_frame", std::string("world"));
             if (!(mount_config >> mount[0] >> mount[1] >> mount[2]) || mount_config >> extra ||
-                !std::all_of(mount.begin(), mount.end(), [](double x) { return std::isfinite(x); }) ||
-                gravity_frame_.empty()) {
+                !std::all_of(mount.begin(), mount.end(), [](double x) { return std::isfinite(x); })) {
                 RCLCPP_ERROR(get_node()->get_logger(),
-                             "Gravity updates require gravity_mount_rpy (three radians) and a reference frame");
+                             "Gravity updates require gravity_mount_rpy (three radians)");
                 return hardware_interface::CallbackReturn::ERROR;
             }
             gravity_mount_ = detail::gravityQuaternion(mount);
@@ -493,8 +491,8 @@ namespace rokae_ros2_control {
             gravity_timer_ = get_node()->create_wall_timer(
                 std::chrono::milliseconds(20), [this] { updateMountingGravity(); });
             RCLCPP_INFO(get_node()->get_logger(),
-                        "Gravity pose input: %s (frame %s); enable with gravity_update_enabled",
-                        gravity_topic.c_str(), gravity_frame_.c_str());
+                        "Gravity pose input: %s; enable with gravity_update_enabled",
+                        gravity_topic.c_str());
         }
         registerStartupGroup();
         param_callback_handle_ = get_node()->add_on_set_parameters_callback(
@@ -507,12 +505,10 @@ namespace rokae_ros2_control {
     void RokaeHardware::receiveGravityPose(const geometry_msgs::msg::PoseStamped& pose) {
         const auto& q = pose.pose.orientation;
         const auto orientation = detail::normalizedGravityPose(Eigen::Quaterniond(q.w, q.x, q.y, q.z));
-        if (!orientation || pose.header.frame_id != gravity_frame_ ||
-            pose.header.stamp.sec < 0 || pose.header.stamp.nanosec >= 1000000000u ||
+        if (!orientation || pose.header.stamp.sec < 0 || pose.header.stamp.nanosec >= 1000000000u ||
             (pose.header.stamp.sec == 0 && pose.header.stamp.nanosec == 0)) {
             RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 2000,
-                                 "Ignoring invalid gravity pose (expected frame %s and a valid stamp/quaternion)",
-                                 gravity_frame_.c_str());
+                                 "Ignoring gravity pose with invalid stamp or quaternion");
             return;
         }
         std::lock_guard<std::mutex> lock(lifecycle_mutex_);

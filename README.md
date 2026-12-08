@@ -350,16 +350,17 @@ Confirm initialization, acceleration/deceleration values, feedback word order,
 and physical motion with the actual device before production use. No iNexus or
 USB-Modbus 120S driver is added by this change.
 
-### Optional dynamic mounting gravity (W2R)
+### Optional dynamic mounting gravity
 
-W2R real Rokae hardware subscribes to `/arm_base_pose` (`geometry_msgs/msg/PoseStamped`)
-on both arms. The expected `header.frame_id` is `world`; the message describes
-`arm_base` in that frame and must carry a fresh stamp. Translation is ignored.
+When configured, each Rokae hardware instance subscribes to a pose topic such as
+`/arm_base_pose` (`geometry_msgs/msg/PoseStamped`). The publisher must supply the
+orientation of `arm_base` expressed in the reference convention expected by the
+Rokae controller, with a fresh stamp. The driver does not look up TF, transform
+the incoming pose, or use `header.frame_id` or translation.
 Each arm composes that quaternion with its explicitly configured
 `gravity_mount_rpy` (relative to `arm_base`, space-separated radians), then
-converts to SDK RPY. Other descriptions opt in by configuring
-`gravity_pose_topic` and `gravity_mount_rpy` in the hardware XML; the frame can
-be overridden with `gravity_reference_frame`.
+converts to SDK RPY. Enable the input by configuring
+`gravity_pose_topic` and `gravity_mount_rpy` in the hardware XML.
 
 The per-hardware-node ROS parameter `gravity_update_enabled` defaults to
 `false`. Set it to `true` on both Rokae hardware nodes for a supervised test:
