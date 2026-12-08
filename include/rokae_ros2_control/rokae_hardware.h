@@ -1,5 +1,6 @@
 #pragma once
 
+#include <geometry_msgs/msg/pose_stamped.hpp>
 #include <hardware_interface/system_interface.hpp>
 #include <hardware_interface/types/hardware_interface_return_values.hpp>
 #include <rcl_interfaces/msg/set_parameters_result.hpp>
@@ -20,6 +21,7 @@
 #include <thread>
 #include <atomic>
 #include <mutex>
+#include <optional>
 
 namespace rokae_ros2_control {
     namespace detail { class ShutdownGuard; }
@@ -189,6 +191,23 @@ namespace rokae_ros2_control {
         // Drain parameter callbacks before stopping or releasing their SDK session.
         std::mutex lifecycle_mutex_;
         std::mutex control_mode_mutex_;
+
+        // The node's non-RT callbacks serialize SDK access with shutdown/paramCallback.
+        struct GravitySample {
+            Eigen::Quaterniond orientation;
+            rclcpp::Time stamp;
+            std::chrono::steady_clock::time_point received;
+        };
+        Eigen::Quaterniond gravity_mount_{Eigen::Quaterniond::Identity()};
+        std::string gravity_frame_;
+        std::optional<GravitySample> gravity_sample_;
+        std::optional<Eigen::Quaterniond> gravity_applied_;
+        std::chrono::steady_clock::time_point gravity_last_send_{};
+        rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr gravity_subscription_;
+        rclcpp::TimerBase::SharedPtr gravity_timer_;
+        void receiveGravityPose(const geometry_msgs::msg::PoseStamped& pose);
+        void updateMountingGravity();
+
 
         // 状态接收相关
         std::atomic<bool> state_receive_started_{false};

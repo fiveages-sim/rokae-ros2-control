@@ -14,6 +14,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # find dependencies
 find_package(ament_cmake REQUIRED)
 find_package(hardware_interface REQUIRED)
+find_package(geometry_msgs REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_lifecycle REQUIRED)
 find_package(pluginlib REQUIRED)
@@ -63,6 +64,7 @@ set(ROKAE_SDK_LINK_LIBRARIES
 )
 target_link_libraries(${PROJECT_NAME} PUBLIC
         ${hardware_interface_TARGETS}
+        ${geometry_msgs_TARGETS}
         ${rclcpp_TARGETS}
         ${rclcpp_lifecycle_TARGETS}
         ${pluginlib_TARGETS}
@@ -92,6 +94,8 @@ install(
 
 if (BUILD_TESTING)
     find_package(ament_cmake_gtest REQUIRED)
+    ament_add_gtest(gravity_orientation_test test/gravity_orientation_test.cpp)
+    target_include_directories(gravity_orientation_test PRIVATE src ${EIGEN3_INCLUDE_DIRS})
     ament_add_gtest(erg32_test test/erg32_test.cpp)
     target_include_directories(erg32_test PRIVATE external/librokae/include ${EIGEN3_INCLUDE_DIRS})
     target_link_libraries(erg32_test ${PROJECT_NAME})
@@ -119,7 +123,7 @@ if (BUILD_TESTING)
     ament_lint_auto_find_test_dependencies()
 endif ()
 
-ament_export_dependencies(hardware_interface rclcpp rclcpp_lifecycle pluginlib)
+ament_export_dependencies(hardware_interface geometry_msgs rclcpp rclcpp_lifecycle pluginlib)
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
 
 ament_package()

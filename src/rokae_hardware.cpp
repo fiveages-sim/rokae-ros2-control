@@ -4,6 +4,7 @@
 #include "rokae_ros2_control/jodell_gripper.h"
 #include "rokae_ros2_control/erg32_gripper.h"
 #include "rokae_ros2_control/linkerhand.h"
+#include "gravity_orientation.h"
 #include "shutdown_guard.h"
 #include "startup_reset.h"
 #include <pluginlib/class_list_macros.hpp>
@@ -468,12 +469,101 @@ namespace rokae_ros2_control {
         // Loading a sibling must not change a robot's mode or start its UDP stream.
         // A later activation error can abort controller_manager without destructors.
         startup_group_ = get_hardware_parameter("startup_group", std::string("default"));
+        const auto gravity_topic = get_hardware_parameter("gravity_pose_topic", std::string{});
+        if (!gravity_topic.empty()) {
+            std::array<double, 3> mount{};
+            std::string extra;
+            std::istringstream mount_config(
+                get_hardware_parameter("gravity_mount_rpy", std::string{}));
+            gravity_frame_ = get_hardware_parameter("gravity_reference_frame", std::string("world"));
+            if (!(mount_config >> mount[0] >> mount[1] >> mount[2]) || mount_config >> extra ||
+                !std::all_of(mount.begin(), mount.end(), [](double x) { return std::isfinite(x); }) ||
+                gravity_frame_.empty()) {
+                RCLCPP_ERROR(get_node()->get_logger(),
+                             "Gravity updates require gravity_mount_rpy (three radians) and a reference frame");
+                return hardware_interface::CallbackReturn::ERROR;
+            }
+            gravity_mount_ = detail::gravityQuaternion(mount);
+            get_node()->declare_parameter<bool>("gravity_update_enabled", false);
+            gravity_subscription_ = get_node()->create_subscription<geometry_msgs::msg::PoseStamped>(
+                gravity_topic, rclcpp::QoS(1),
+                [this](const geometry_msgs::msg::PoseStamped& pose) { receiveGravityPose(pose); });
+            // Poll more often than the RPC period to avoid dropping to 5 Hz due to
+            // ordinary timer jitter around the strict 100 ms RPC interval.
+            gravity_timer_ = get_node()->create_wall_timer(
+                std::chrono::milliseconds(20), [this] { updateMountingGravity(); });
+            RCLCPP_INFO(get_node()->get_logger(),
+                        "Gravity pose input: %s (frame %s); enable with gravity_update_enabled",
+                        gravity_topic.c_str(), gravity_frame_.c_str());
+        }
         registerStartupGroup();
         param_callback_handle_ = get_node()->add_on_set_parameters_callback(
             std::bind(&RokaeHardware::paramCallback, this, std::placeholders::_1));
         RCLCPP_INFO(get_node()->get_logger(), "Hardware loaded; robot connection deferred until activation");
 
         return hardware_interface::CallbackReturn::SUCCESS;
+    }
+
+    void RokaeHardware::receiveGravityPose(const geometry_msgs::msg::PoseStamped& pose) {
+        const auto& q = pose.pose.orientation;
+        const auto orientation = detail::normalizedGravityPose(Eigen::Quaterniond(q.w, q.x, q.y, q.z));
+        if (!orientation || pose.header.frame_id != gravity_frame_ ||
+            pose.header.stamp.sec < 0 || pose.header.stamp.nanosec >= 1000000000u ||
+            (pose.header.stamp.sec == 0 && pose.header.stamp.nanosec == 0)) {
+            RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 2000,
+                                 "Ignoring invalid gravity pose (expected frame %s and a valid stamp/quaternion)",
+                                 gravity_frame_.c_str());
+            return;
+        }
+        std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+        if (!hardware_active_) return;
+        const auto stamp = rclcpp::Time(pose.header.stamp, get_node()->get_clock()->get_clock_type());
+        const auto age = get_node()->now() - stamp;
+        if (age.nanoseconds() < 0 || age > rclcpp::Duration::from_seconds(0.25)) return;
+        if (gravity_sample_ && stamp <= gravity_sample_->stamp) return;
+        gravity_sample_ = GravitySample{*orientation, stamp, std::chrono::steady_clock::now()};
+    }
+
+    void RokaeHardware::updateMountingGravity() {
+        std::unique_lock<std::mutex> lock(lifecycle_mutex_, std::try_to_lock);
+        if (!lock || !hardware_active_ || rt_control_faulted_ || !arm_robot_) return;
+        if (!get_node()->get_parameter("gravity_update_enabled").as_bool()) {
+            gravity_applied_.reset();
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        const auto ros_now = get_node()->now();
+        if (!gravity_sample_ || now - gravity_sample_->received > std::chrono::milliseconds(250) ||
+            ros_now < gravity_sample_->stamp ||
+            ros_now - gravity_sample_->stamp > rclcpp::Duration::from_seconds(0.25)) {
+            RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 2000,
+                                 "Gravity pose missing or stale; not sending updateGravity to %s",
+                                 arm_ip_.c_str());
+            return;
+        }
+        // Timer jitter must not cause catch-up RPCs.
+        if (now - gravity_last_send_ < std::chrono::milliseconds(100)) return;
+        constexpr double threshold = 0.0017453292519943296;  // 0.1 degree
+        const Eigen::Quaterniond target = (gravity_sample_->orientation * gravity_mount_).normalized();
+        if (gravity_applied_ && gravity_applied_->angularDistance(target) < threshold) return;
+        const auto rpy = detail::gravityRpy(target);
+        gravity_last_send_ = now;
+        std::error_code ec;
+        arm_robot_->updateGravity({rpy[0], rpy[1], rpy[2]}, ec);
+        if (ec) {
+            RCLCPP_ERROR_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 2000,
+                                  "updateGravity failed for %s: %d (%s)",
+                                  arm_ip_.c_str(), ec.value(), ec.message().c_str());
+            return;
+        }
+        if (!gravity_applied_) {
+            RCLCPP_INFO(get_node()->get_logger(), "updateGravity accepted for %s: [%.6f, %.6f, %.6f] rad",
+                        arm_ip_.c_str(), rpy[0], rpy[1], rpy[2]);
+        } else {
+            RCLCPP_DEBUG(get_node()->get_logger(), "updateGravity accepted for %s: [%.6f, %.6f, %.6f] rad",
+                         arm_ip_.c_str(), rpy[0], rpy[1], rpy[2]);
+        }
+        gravity_applied_ = target;
     }
 
     void RokaeHardware::configureLoad(
@@ -1407,6 +1497,11 @@ namespace rokae_ros2_control {
         std::vector<std::unique_lock<std::mutex>> parameter_locks;
         parameter_locks.reserve(members.size());
         for (auto* member : members) parameter_locks.emplace_back(member->lifecycle_mutex_);
+        for (auto* member : members) {
+            member->gravity_sample_.reset();
+            member->gravity_applied_.reset();
+            member->gravity_last_send_ = {};
+        }
 
         bool success = true;
         const auto cleanup = [&success](RokaeHardware* member, const char* label, const auto& action) {

@@ -349,3 +349,25 @@ has been checked with configuration/conversion tests, not verified on hardware.
 Confirm initialization, acceleration/deceleration values, feedback word order,
 and physical motion with the actual device before production use. No iNexus or
 USB-Modbus 120S driver is added by this change.
+
+### Optional dynamic mounting gravity (W2R)
+
+W2R real Rokae hardware subscribes to `/arm_base_pose` (`geometry_msgs/msg/PoseStamped`)
+on both arms. The expected `header.frame_id` is `world`; the message describes
+`arm_base` in that frame and must carry a fresh stamp. Translation is ignored.
+Each arm composes that quaternion with its explicitly configured
+`gravity_mount_rpy` (relative to `arm_base`, space-separated radians), then
+converts to SDK RPY. Other descriptions opt in by configuring
+`gravity_pose_topic` and `gravity_mount_rpy` in the hardware XML; the frame can
+be overridden with `gravity_reference_frame`.
+
+The per-hardware-node ROS parameter `gravity_update_enabled` defaults to
+`false`. Set it to `true` on both Rokae hardware nodes for a supervised test:
+the first fresh sample is sent, followed only by changes of at least 0.1 degrees
+relative to the last accepted orientation. Calls use the existing SDK session,
+outside the realtime loop, at most once per 100 ms per arm. Invalid or stale
+samples are not sent; a controller error leaves the last accepted orientation
+unchanged. Disabling stops future calls; it does not undo a setting already
+accepted by the controller. A missing stream is logged, not treated as an
+automatic motion interlock. Verify the source and controller axis conventions
+before enabling it on powered hardware.
