@@ -15,6 +15,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 find_package(ament_cmake REQUIRED)
 find_package(hardware_interface REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(tf2_ros REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_lifecycle REQUIRED)
 find_package(pluginlib REQUIRED)
@@ -65,6 +66,7 @@ set(ROKAE_SDK_LINK_LIBRARIES
 target_link_libraries(${PROJECT_NAME} PUBLIC
         ${hardware_interface_TARGETS}
         ${geometry_msgs_TARGETS}
+        ${tf2_ros_TARGETS}
         ${rclcpp_TARGETS}
         ${rclcpp_lifecycle_TARGETS}
         ${pluginlib_TARGETS}
@@ -123,7 +125,7 @@ if (BUILD_TESTING)
     ament_lint_auto_find_test_dependencies()
 endif ()
 
-ament_export_dependencies(hardware_interface geometry_msgs rclcpp rclcpp_lifecycle pluginlib)
+ament_export_dependencies(hardware_interface geometry_msgs tf2_ros rclcpp rclcpp_lifecycle pluginlib)
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
 
 ament_package()

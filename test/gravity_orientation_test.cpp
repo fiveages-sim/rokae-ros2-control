@@ -42,5 +42,55 @@ TEST(GravityOrientation, RejectsNonUnitOrNonFiniteQuaternion) {
     ASSERT_TRUE(normalizedGravityPose(Eigen::Quaterniond(1.001, 0.0, 0.0, 0.0)));
     EXPECT_NEAR(normalizedGravityPose(Eigen::Quaterniond(1.001, 0.0, 0.0, 0.0))->norm(), 1.0, 1e-10);
 }
+using namespace std::chrono_literals;
+
+GravityObservation observation(std::chrono::milliseconds time, double pitch = 0.0) {
+    return {gravityQuaternion({0.0, pitch, 0.0}),
+            std::chrono::duration_cast<std::chrono::nanoseconds>(time + 1s).count(),
+            GravityStartupGate::Clock::time_point{} + time};
+}
+
+TEST(GravityStartupGate, AcceptsOnlyAfterSustainedFreshStableObservations) {
+    GravityStartupGate gate;
+    for (const auto time : {0ms, 100ms, 200ms, 300ms}) {
+        const auto o = observation(time, 0.0001 * (time.count() % 3));
+        gate.observe(o, o.stamp_ns);
+        EXPECT_EQ(gate.ready(o.stamp_ns, o.received).has_value(), time == 300ms);
+    }
+    const auto o = observation(510ms);
+    EXPECT_FALSE(gate.ready(o.stamp_ns, o.received));
+}
+
+TEST(GravityStartupGate, RejectsReplaysAndStaleOrFutureStamps) {
+    GravityStartupGate gate;
+    const auto first = observation(0ms);
+    for (const auto time : {0ms, 100ms, 200ms, 300ms}) {
+        auto repeated = observation(time);
+        const auto now_ns = repeated.stamp_ns;
+        repeated.stamp_ns = first.stamp_ns;
+        gate.observe(repeated, now_ns);
+        EXPECT_FALSE(gate.ready(now_ns, repeated.received));
+    }
+    EXPECT_FALSE(gravityStampFresh(first.stamp_ns + 1, first.stamp_ns));
+    EXPECT_FALSE(gravityStampFresh(0, first.stamp_ns));
+}
+
+TEST(GravityStartupGate, GapAndTiltJumpRestartStabilityWindow) {
+    GravityStartupGate gate;
+    const auto feed = [&gate](auto time, double pitch) {
+        const auto o = observation(time, pitch);
+        gate.observe(o, o.stamp_ns);
+        return gate.ready(o.stamp_ns, o.received).has_value();
+    };
+    EXPECT_FALSE(feed(0ms, 0));
+    EXPECT_FALSE(feed(100ms, 0));
+    EXPECT_FALSE(feed(200ms, 0));
+    EXPECT_FALSE(feed(450ms, 0));   // Reception gap resets the window.
+    EXPECT_FALSE(feed(550ms, 0));
+    EXPECT_FALSE(feed(650ms, 0.03));  // More than one degree.
+    EXPECT_FALSE(feed(750ms, 0.03));
+    EXPECT_FALSE(feed(850ms, 0.03));
+    EXPECT_TRUE(feed(950ms, 0.03));
+}
 }  // namespace
 }  // namespace rokae_ros2_control::detail

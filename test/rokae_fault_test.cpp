@@ -5,6 +5,8 @@
 #include "rokae_ros2_control/linkerhand.h"
 
 #include <gtest/gtest.h>
+#include <tf2_ros/buffer.hpp>
+#include <tf2_ros/transform_broadcaster.hpp>
 #include <future>
 #include <string_view>
 #include "fake_startup_helper.h"
@@ -61,6 +63,14 @@ public:
     }
     static const auto& filters(const RokaeHardware& hardware) { return hardware.command_filters_; }
     static void rollback(RokaeHardware& hardware) { hardware.rollbackStartupGroup(); }
+    static void pollBodyGravityTf(RokaeHardware& hardware) { hardware.pollBodyGravityTf(); }
+    static auto gravitySample(const RokaeHardware& hardware) { return hardware.gravity_sample_; }
+    static bool hasExternalGravitySubscription(const RokaeHardware& hardware) {
+        return hardware.gravity_subscription_ != nullptr;
+    }
+    static bool setGravityTf(RokaeHardware& hardware, const geometry_msgs::msg::TransformStamped& tf) {
+        return hardware.gravity_tf_buffer_->setTransform(tf, "test source");
+    }
     static void installTool(RokaeHardware& hardware, std::unique_ptr<RokaeGripperInterface> tool) {
         hardware.gripper_ = std::move(tool);
     }
@@ -162,6 +172,135 @@ TEST_F(RokaeStartup, LoadingBothArmsDoesNotConnectOrStartRealtimeState) {
         EXPECT_FALSE(RokaeHardwareTestPeer::running(*hardware));
         EXPECT_FALSE(RokaeHardwareTestPeer::joinable(*hardware));
     }
+}
+
+TEST_F(RokaeStartup, GravityOptOutBypassesPoseAndDoesNotExposeRuntimeSwitch) {
+    FakeStartupHelper helper("touch \"$0.called\"; exit 4");
+    RokaeHardware hardware;
+    auto p = parameters("gravity_off");
+    p.hardware_info.hardware_parameters["dynamic_gravity_enabled"] = "false";
+    p.hardware_info.hardware_parameters["gravity_pose_topic"] = "/missing_gravity_pose_test";
+    ASSERT_EQ(hardware.init(p), hardware_interface::CallbackReturn::SUCCESS);
+    EXPECT_FALSE(hardware.get_node()->has_parameter("gravity_update_enabled"));
+    RokaeHardwareTestPeer::startupHelper(hardware, helper.path());
+
+    EXPECT_EQ(hardware.on_activate(rclcpp_lifecycle::State{}), hardware_interface::CallbackReturn::ERROR);
+    EXPECT_TRUE(std::filesystem::exists(helper.path() + ".called"));
+    EXPECT_FALSE(RokaeHardwareTestPeer::connected(hardware));
+}
+
+TEST_F(RokaeStartup, GravityOptInBlocksSdkResetWithoutFreshStream) {
+    FakeStartupHelper helper("touch \"$0.called\"; exit 4");
+    RokaeHardware hardware;
+    auto p = parameters("gravity_missing");
+    p.hardware_info.hardware_parameters["dynamic_gravity_enabled"] = "true";
+    p.hardware_info.hardware_parameters["gravity_pose_topic"] = "/missing_gravity_pose_test";
+    p.hardware_info.hardware_parameters["gravity_mount_rpy"] = "0 0 0";
+    ASSERT_EQ(hardware.init(p), hardware_interface::CallbackReturn::SUCCESS);
+    EXPECT_TRUE(hardware.get_node()->get_parameter("gravity_update_enabled").as_bool());
+    RokaeHardwareTestPeer::startupHelper(hardware, helper.path());
+
+    EXPECT_EQ(hardware.on_activate(rclcpp_lifecycle::State{}), hardware_interface::CallbackReturn::ERROR);
+    EXPECT_FALSE(std::filesystem::exists(helper.path() + ".called"));
+    EXPECT_FALSE(RokaeHardwareTestPeer::connected(hardware));
+}
+
+TEST_F(RokaeStartup, BodyGravityStartsWithoutTfOrAnExternalTopic)
+{
+    FakeStartupHelper helper("touch \"$0.called\"; exit 4");
+    RokaeHardware hardware;
+    auto p = parameters("body_gravity_waiting");
+    p.hardware_info.hardware_parameters["dynamic_gravity_enabled"] = "true";
+    p.hardware_info.hardware_parameters["gravity_pose_source"] = "body";
+    p.hardware_info.hardware_parameters["gravity_mount_rpy"] = "0 0 0";
+    ASSERT_EQ(hardware.init(p), hardware_interface::CallbackReturn::SUCCESS);
+    EXPECT_TRUE(hardware.get_node()->get_parameter("gravity_update_enabled").as_bool());
+    EXPECT_FALSE(RokaeHardwareTestPeer::hasExternalGravitySubscription(hardware));
+    RokaeHardwareTestPeer::startupHelper(hardware, helper.path());
+
+    EXPECT_EQ(hardware.on_activate(rclcpp_lifecycle::State{}), hardware_interface::CallbackReturn::ERROR);
+    EXPECT_TRUE(std::filesystem::exists(helper.path() + ".called"));
+    EXPECT_FALSE(RokaeHardwareTestPeer::connected(hardware));
+    EXPECT_FALSE(RokaeHardwareTestPeer::gravitySample(hardware));
+}
+
+TEST_F(RokaeStartup, BodyGravityFollowsFreshTfWithoutRetimestampingOldSamples)
+{
+    RokaeHardware hardware;
+    auto p = parameters("body_gravity_tf");
+    p.hardware_info.hardware_parameters["dynamic_gravity_enabled"] = "true";
+    p.hardware_info.hardware_parameters["gravity_pose_source"] = "body";
+    p.hardware_info.hardware_parameters["gravity_mount_rpy"] = "0 0 0";
+    ASSERT_EQ(hardware.init(p), hardware_interface::CallbackReturn::SUCCESS);
+    RokaeHardwareTestPeer::activateForTest(hardware);
+
+    RokaeHardwareTestPeer::pollBodyGravityTf(hardware);
+    EXPECT_FALSE(RokaeHardwareTestPeer::gravitySample(hardware));
+
+    const auto node = rclcpp::Node::make_shared("body_gravity_tf_source");
+    tf2_ros::TransformBroadcaster broadcaster(node);
+    geometry_msgs::msg::TransformStamped tf;
+    tf.header.frame_id = "base_footprint";
+    tf.child_frame_id = "arm_base";
+    tf.transform.rotation.y = std::sin(0.1);
+    tf.transform.rotation.w = std::cos(0.1);
+    tf.header.stamp = node->now() - rclcpp::Duration::from_seconds(1.0);
+    ASSERT_TRUE(RokaeHardwareTestPeer::setGravityTf(hardware, tf));
+    RokaeHardwareTestPeer::pollBodyGravityTf(hardware);
+    EXPECT_FALSE(RokaeHardwareTestPeer::gravitySample(hardware));
+
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < until && !RokaeHardwareTestPeer::gravitySample(hardware)) {
+        tf.header.stamp = node->now();
+        broadcaster.sendTransform(tf);
+        executor_->spin_some();
+        RokaeHardwareTestPeer::pollBodyGravityTf(hardware);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const auto sample = RokaeHardwareTestPeer::gravitySample(hardware);
+    ASSERT_TRUE(sample);
+    EXPECT_NEAR(sample->orientation.y(), std::sin(0.1), 1e-9);
+    EXPECT_NEAR(sample->orientation.w(), std::cos(0.1), 1e-9);
+    EXPECT_LT(node->now().nanoseconds() - sample->stamp.nanoseconds(), 250000000);
+    RokaeHardwareTestPeer::pollBodyGravityTf(hardware);
+    const auto repeat = RokaeHardwareTestPeer::gravitySample(hardware);
+    ASSERT_TRUE(repeat);
+    EXPECT_EQ(repeat->stamp, sample->stamp);
+    EXPECT_EQ(repeat->received, sample->received);
+}
+
+TEST_F(RokaeStartup, GravityOptInReadsStablePoseWithoutSpinningMainExecutor) {
+    FakeStartupHelper helper("touch \"$0.called\"; exit 4");
+    RokaeHardware hardware;
+    auto p = parameters("gravity_ready");
+    const char* topic = "/fresh_gravity_pose_test";
+    p.hardware_info.hardware_parameters["dynamic_gravity_enabled"] = "true";
+    p.hardware_info.hardware_parameters["gravity_pose_topic"] = topic;
+    p.hardware_info.hardware_parameters["gravity_mount_rpy"] = "0 0 0";
+    ASSERT_EQ(hardware.init(p), hardware_interface::CallbackReturn::SUCCESS);
+    RokaeHardwareTestPeer::startupHelper(hardware, helper.path());
+
+    const auto source = rclcpp::Node::make_shared("gravity_startup_test_source");
+    const auto publisher = source->create_publisher<geometry_msgs::msg::PoseStamped>(topic, rclcpp::QoS(1));
+    std::atomic<bool> done{false};
+    auto publishing = std::async(std::launch::async, [&] {
+        geometry_msgs::msg::PoseStamped pose;
+        pose.pose.orientation.w = 1.0;
+        while (!done && rclcpp::ok()) {
+            pose.header.stamp = source->now();
+            publisher->publish(pose);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    });
+    const auto result = hardware.on_activate(rclcpp_lifecycle::State{});
+    done = true;
+    publishing.get();
+
+    // Reaching the fake reset proves the independent readiness gate passed,
+    // without opening an SDK connection or issuing any robot commands.
+    EXPECT_EQ(result, hardware_interface::CallbackReturn::ERROR);
+    EXPECT_TRUE(std::filesystem::exists(helper.path() + ".called"));
+    EXPECT_FALSE(RokaeHardwareTestPeer::connected(hardware));
 }
 
 TEST_F(RokaeStartup, ModeCanBeConfiguredBeforeActivationWithoutConnecting) {

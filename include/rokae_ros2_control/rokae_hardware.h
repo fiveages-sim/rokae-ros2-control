@@ -23,6 +23,11 @@
 #include <mutex>
 #include <optional>
 
+namespace tf2_ros {
+    class Buffer;
+    class TransformListener;
+}
+
 namespace rokae_ros2_control {
     namespace detail { class ShutdownGuard; }
     /**
@@ -198,14 +203,23 @@ namespace rokae_ros2_control {
             rclcpp::Time stamp;
             std::chrono::steady_clock::time_point received;
         };
+        enum class GravityPoseSource { Off, External, BodyTf };
+        GravityPoseSource gravity_pose_source_{GravityPoseSource::Off};
+        std::string gravity_topic_;  // External mode only.
         Eigen::Quaterniond gravity_mount_{Eigen::Quaterniond::Identity()};
         std::optional<GravitySample> gravity_sample_;
         std::optional<Eigen::Quaterniond> gravity_applied_;
         std::chrono::steady_clock::time_point gravity_last_send_{};
         rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr gravity_subscription_;
+        std::unique_ptr<tf2_ros::Buffer> gravity_tf_buffer_;
+        std::unique_ptr<tf2_ros::TransformListener> gravity_tf_listener_;
         rclcpp::TimerBase::SharedPtr gravity_timer_;
         void receiveGravityPose(const geometry_msgs::msg::PoseStamped& pose);
+        void pollBodyGravityTf();
+        void recordGravityObservation(const Eigen::Quaterniond& orientation, std::int64_t stamp_ns,
+                                      std::chrono::steady_clock::time_point received);
         void updateMountingGravity();
+        bool sendMountingGravity(const Eigen::Quaterniond& target);
 
 
         // 状态接收相关

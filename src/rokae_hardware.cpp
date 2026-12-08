@@ -8,6 +8,8 @@
 #include "shutdown_guard.h"
 #include "startup_reset.h"
 #include <pluginlib/class_list_macros.hpp>
+#include <tf2_ros/buffer.hpp>
+#include <tf2_ros/transform_listener.hpp>
 #include <sstream>
 #include <iomanip>
 #include <type_traits>
@@ -30,6 +32,74 @@ namespace rokae_ros2_control {
         constexpr int kSdkFilterCartesianFrequency = 10;
         constexpr int kSdkFilterTorqueFrequency = 10;
         constexpr auto kStateSnapshotMaxAge = std::chrono::milliseconds(50);
+
+        using GravityPose = geometry_msgs::msg::PoseStamped;
+        constexpr auto kGravityStartupTimeout = std::chrono::seconds(5);
+        constexpr char kBodyGravityRoot[] = "base_footprint";
+        constexpr char kBodyGravityTip[] = "arm_base";
+
+        std::optional<detail::GravityObservation> gravityObservation(
+            const geometry_msgs::msg::Quaternion& q, const builtin_interfaces::msg::Time& stamp) {
+            const auto orientation = detail::normalizedGravityPose(Eigen::Quaterniond(q.w, q.x, q.y, q.z));
+            if (!orientation || stamp.sec < 0 || stamp.nanosec >= 1000000000u ||
+                (stamp.sec == 0 && stamp.nanosec == 0)) {
+                return std::nullopt;
+            }
+            return detail::GravityObservation{*orientation,
+                static_cast<std::int64_t>(stamp.sec) * 1000000000 + stamp.nanosec,
+                std::chrono::steady_clock::now()};
+        }
+
+        // Activation can run on the normal ROS executor. Spin just this separate,
+        // non-auto-added callback group so the preflight cannot wait on itself.
+        class StartupGravityReader {
+        public:
+            StartupGravityReader(const rclcpp::Node::SharedPtr& node, const std::string& topic)
+                : node_(node), context_(node_->get_node_base_interface()->get_context()),
+                  group_(node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false)),
+                  executor_(executorOptions(context_)) {
+                rclcpp::SubscriptionOptions options;
+                options.callback_group = group_;
+                subscription_ = node_->create_subscription<GravityPose>(
+                    topic, rclcpp::QoS(1),
+                    [this](const GravityPose& pose) {
+                        const auto observation = gravityObservation(pose.pose.orientation, pose.header.stamp);
+                        if (observation) {
+                            gate_.observe(*observation, node_->now().nanoseconds());
+                        } else {
+                            gate_.reset();
+                        }
+                    }, options);
+                executor_.add_callback_group(group_, node_->get_node_base_interface());
+            }
+
+            detail::GravityObservation waitStable(const char* stage) {
+                using Clock = std::chrono::steady_clock;
+                const auto deadline = Clock::now() + kGravityStartupTimeout;
+                while (rclcpp::ok(context_) && Clock::now() < deadline) {
+                    executor_.spin_some();
+                    if (const auto sample = gate_.ready(node_->now().nanoseconds(), Clock::now())) {
+                        return *sample;
+                    }
+                    executor_.spin_once(std::chrono::milliseconds(20));
+                }
+                throw std::runtime_error(std::string("No fresh, stable arm_base pose ") + stage);
+            }
+
+        private:
+            static rclcpp::ExecutorOptions executorOptions(const rclcpp::Context::SharedPtr& context) {
+                rclcpp::ExecutorOptions options;
+                options.context = context;
+                return options;
+            }
+
+            rclcpp::Node::SharedPtr node_;
+            rclcpp::Context::SharedPtr context_;
+            rclcpp::CallbackGroup::SharedPtr group_;
+            detail::GravityStartupGate gate_;
+            rclcpp::Subscription<GravityPose>::SharedPtr subscription_;
+            rclcpp::executors::SingleThreadedExecutor executor_;
+        };
 
         std::string normalizeControlMode(const std::string &mode) {
             std::string normalized = mode;
@@ -469,30 +539,53 @@ namespace rokae_ros2_control {
         // Loading a sibling must not change a robot's mode or start its UDP stream.
         // A later activation error can abort controller_manager without destructors.
         startup_group_ = get_hardware_parameter("startup_group", std::string("default"));
-        const auto gravity_topic = get_hardware_parameter("gravity_pose_topic", std::string{});
-        if (!gravity_topic.empty()) {
+        if (get_hardware_parameter("dynamic_gravity_enabled", false)) {
+            const auto source = get_hardware_parameter("gravity_pose_source", std::string{"external"});
+            if (source == "external") {
+                gravity_pose_source_ = GravityPoseSource::External;
+                gravity_topic_ = get_hardware_parameter("gravity_pose_topic", std::string{});
+                if (gravity_topic_.empty()) {
+                    RCLCPP_ERROR(get_node()->get_logger(), "External dynamic gravity requires gravity_pose_topic");
+                    return hardware_interface::CallbackReturn::ERROR;
+                }
+            } else if (source == "body") {
+                gravity_pose_source_ = GravityPoseSource::BodyTf;
+            } else {
+                RCLCPP_ERROR(get_node()->get_logger(), "Unsupported gravity_pose_source: %s", source.c_str());
+                return hardware_interface::CallbackReturn::ERROR;
+            }
+
             std::array<double, 3> mount{};
             std::string extra;
             std::istringstream mount_config(
                 get_hardware_parameter("gravity_mount_rpy", std::string{}));
             if (!(mount_config >> mount[0] >> mount[1] >> mount[2]) || mount_config >> extra ||
                 !std::all_of(mount.begin(), mount.end(), [](double x) { return std::isfinite(x); })) {
-                RCLCPP_ERROR(get_node()->get_logger(),
-                             "Gravity updates require gravity_mount_rpy (three radians)");
+                RCLCPP_ERROR(get_node()->get_logger(), "Dynamic gravity requires gravity_mount_rpy (three radians)");
                 return hardware_interface::CallbackReturn::ERROR;
             }
+
             gravity_mount_ = detail::gravityQuaternion(mount);
-            get_node()->declare_parameter<bool>("gravity_update_enabled", false);
-            gravity_subscription_ = get_node()->create_subscription<geometry_msgs::msg::PoseStamped>(
-                gravity_topic, rclcpp::QoS(1),
-                [this](const geometry_msgs::msg::PoseStamped& pose) { receiveGravityPose(pose); });
-            // Poll more often than the RPC period to avoid dropping to 5 Hz due to
-            // ordinary timer jitter around the strict 100 ms RPC interval.
+            get_node()->declare_parameter<bool>("gravity_update_enabled", true);
+            if (gravity_pose_source_ == GravityPoseSource::External) {
+                gravity_subscription_ = get_node()->create_subscription<GravityPose>(
+                    gravity_topic_, rclcpp::QoS(1),
+                    [this](const GravityPose& pose) { receiveGravityPose(pose); });
+                RCLCPP_INFO(get_node()->get_logger(),
+                            "External dynamic gravity: requiring stable startup pose on %s", gravity_topic_.c_str());
+            } else {
+                // Reuse the hardware node's executor; no extra TF thread or synchronous wait.
+                gravity_tf_buffer_ = std::make_unique<tf2_ros::Buffer>(get_node()->get_clock());
+                gravity_tf_listener_ = std::make_unique<tf2_ros::TransformListener>(
+                    *gravity_tf_buffer_, get_node(), false);
+                RCLCPP_INFO(get_node()->get_logger(),
+                            "Body dynamic gravity: normal startup, then follow live %s -> %s TF",
+                            kBodyGravityRoot, kBodyGravityTip);
+            }
+
+            // Poll more often than the RPC period to avoid dropping to 5 Hz due to timer jitter.
             gravity_timer_ = get_node()->create_wall_timer(
                 std::chrono::milliseconds(20), [this] { updateMountingGravity(); });
-            RCLCPP_INFO(get_node()->get_logger(),
-                        "Gravity pose input: %s; enable with gravity_update_enabled",
-                        gravity_topic.c_str());
         }
         registerStartupGroup();
         param_callback_handle_ = get_node()->add_on_set_parameters_callback(
@@ -503,21 +596,39 @@ namespace rokae_ros2_control {
     }
 
     void RokaeHardware::receiveGravityPose(const geometry_msgs::msg::PoseStamped& pose) {
-        const auto& q = pose.pose.orientation;
-        const auto orientation = detail::normalizedGravityPose(Eigen::Quaterniond(q.w, q.x, q.y, q.z));
-        if (!orientation || pose.header.stamp.sec < 0 || pose.header.stamp.nanosec >= 1000000000u ||
-            (pose.header.stamp.sec == 0 && pose.header.stamp.nanosec == 0)) {
+        const auto observation = gravityObservation(pose.pose.orientation, pose.header.stamp);
+        if (!observation) {
             RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 2000,
                                  "Ignoring gravity pose with invalid stamp or quaternion");
             return;
         }
         std::lock_guard<std::mutex> lock(lifecycle_mutex_);
         if (!hardware_active_) return;
-        const auto stamp = rclcpp::Time(pose.header.stamp, get_node()->get_clock()->get_clock_type());
-        const auto age = get_node()->now() - stamp;
-        if (age.nanoseconds() < 0 || age > rclcpp::Duration::from_seconds(0.25)) return;
+        recordGravityObservation(observation->orientation, observation->stamp_ns, observation->received);
+    }
+
+    // Called with lifecycle_mutex_ held, by the external subscription or body TF timer.
+    void RokaeHardware::recordGravityObservation(const Eigen::Quaterniond& orientation,
+                                                  std::int64_t stamp_ns,
+                                                  std::chrono::steady_clock::time_point received) {
+        const auto now = get_node()->now();
+        if (!detail::gravityStampFresh(stamp_ns, now.nanoseconds())) return;
+        const auto stamp = rclcpp::Time(stamp_ns, now.get_clock_type());
         if (gravity_sample_ && stamp <= gravity_sample_->stamp) return;
-        gravity_sample_ = GravitySample{*orientation, stamp, std::chrono::steady_clock::now()};
+        gravity_sample_ = GravitySample{orientation, stamp, received};
+    }
+
+    void RokaeHardware::pollBodyGravityTf() {
+        try {
+            const auto tf = gravity_tf_buffer_->lookupTransform(
+                kBodyGravityRoot, kBodyGravityTip, tf2::TimePointZero);
+            const auto observation = gravityObservation(tf.transform.rotation, tf.header.stamp);
+            if (observation) {
+                recordGravityObservation(observation->orientation, observation->stamp_ns, observation->received);
+            }
+        } catch (const tf2::TransformException&) {
+            // The normal freshness check handles absent or disconnected TF.
+        }
     }
 
     void RokaeHardware::updateMountingGravity() {
@@ -527,13 +638,14 @@ namespace rokae_ros2_control {
             gravity_applied_.reset();
             return;
         }
+        if (gravity_pose_source_ == GravityPoseSource::BodyTf) pollBodyGravityTf();
         const auto now = std::chrono::steady_clock::now();
         const auto ros_now = get_node()->now();
-        if (!gravity_sample_ || now - gravity_sample_->received > std::chrono::milliseconds(250) ||
-            ros_now < gravity_sample_->stamp ||
-            ros_now - gravity_sample_->stamp > rclcpp::Duration::from_seconds(0.25)) {
+        if (!gravity_sample_ || now - gravity_sample_->received > detail::kGravityPoseMaxAge ||
+            !detail::gravityStampFresh(gravity_sample_->stamp.nanoseconds(), ros_now.nanoseconds())) {
             RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 2000,
-                                 "Gravity pose missing or stale; not sending updateGravity to %s",
+                                 "Gravity %s missing or stale; not sending updateGravity to %s",
+                                 gravity_pose_source_ == GravityPoseSource::BodyTf ? "TF base_footprint -> arm_base" : "pose",
                                  arm_ip_.c_str());
             return;
         }
@@ -542,15 +654,20 @@ namespace rokae_ros2_control {
         constexpr double threshold = 0.0017453292519943296;  // 0.1 degree
         const Eigen::Quaterniond target = (gravity_sample_->orientation * gravity_mount_).normalized();
         if (gravity_applied_ && gravity_applied_->angularDistance(target) < threshold) return;
+        sendMountingGravity(target);
+    }
+
+    // Called with lifecycle_mutex_ held. The target is the arm base, not arm_base.
+    bool RokaeHardware::sendMountingGravity(const Eigen::Quaterniond& target) {
         const auto rpy = detail::gravityRpy(target);
-        gravity_last_send_ = now;
+        gravity_last_send_ = std::chrono::steady_clock::now();
         std::error_code ec;
         arm_robot_->updateGravity({rpy[0], rpy[1], rpy[2]}, ec);
         if (ec) {
             RCLCPP_ERROR_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 2000,
                                   "updateGravity failed for %s: %d (%s)",
                                   arm_ip_.c_str(), ec.value(), ec.message().c_str());
-            return;
+            return false;
         }
         if (!gravity_applied_) {
             RCLCPP_INFO(get_node()->get_logger(), "updateGravity accepted for %s: [%.6f, %.6f, %.6f] rad",
@@ -560,6 +677,7 @@ namespace rokae_ros2_control {
                          arm_ip_.c_str(), rpy[0], rpy[1], rpy[2]);
         }
         gravity_applied_ = target;
+        return true;
     }
 
     void RokaeHardware::configureLoad(
@@ -1024,7 +1142,16 @@ namespace rokae_ros2_control {
         RCLCPP_INFO(get_node()->get_logger(), "Activating RokaeHardware...");
 
         try {
+            std::unique_ptr<StartupGravityReader> startup_gravity;
+            if (gravity_pose_source_ == GravityPoseSource::External) {
+                RCLCPP_INFO(get_node()->get_logger(), "Waiting for stable startup pose on %s",
+                            gravity_topic_.c_str());
+                startup_gravity = std::make_unique<StartupGravityReader>(get_node(), gravity_topic_);
+                startup_gravity->waitStable("before opening the SDK session");
+            }
+
             initializeXCoreSDK();
+            if (startup_gravity) startup_gravity->waitStable("before power-on");
             std::error_code ec;
 
             // 上电
@@ -1079,6 +1206,16 @@ namespace rokae_ros2_control {
             }
 
             if (rt_control_faulted_) throw std::runtime_error("Realtime state failed during activation");
+            if (startup_gravity) {
+                const auto pose = startup_gravity->waitStable("before starting realtime control");
+                std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+                const Eigen::Quaterniond target = (pose.orientation * gravity_mount_).normalized();
+                if (!sendMountingGravity(target)) {
+                    throw std::runtime_error("Controller rejected initial updateGravity");
+                }
+                gravity_sample_ = GravitySample{pose.orientation,
+                    rclcpp::Time(pose.stamp_ns, get_node()->get_clock()->get_clock_type()), pose.received};
+            }
             hardware_active_ = true;
             RCLCPP_INFO(get_node()->get_logger(), "✅ RokaeHardware activated and ready!");
         } catch (const std::exception &e) {

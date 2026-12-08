@@ -352,23 +352,45 @@ USB-Modbus 120S driver is added by this change.
 
 ### Optional dynamic mounting gravity
 
-When configured, each Rokae hardware instance subscribes to a pose topic such as
-`/arm_base_pose` (`geometry_msgs/msg/PoseStamped`). The publisher must supply the
-orientation of `arm_base` expressed in the reference convention expected by the
-Rokae controller, with a fresh stamp. The driver does not look up TF, transform
-the incoming pose, or use `header.frame_id` or translation.
-Each arm composes that quaternion with its explicitly configured
-`gravity_mount_rpy` (relative to `arm_base`, space-separated radians), then
-converts to SDK RPY. Enable the input by configuring
-`gravity_pose_topic` and `gravity_mount_rpy` in the hardware XML.
+Set the mode in the machine profile when the description exposes this option:
 
-The per-hardware-node ROS parameter `gravity_update_enabled` defaults to
-`false`. Set it to `true` on both Rokae hardware nodes for a supervised test:
-the first fresh sample is sent, followed only by changes of at least 0.1 degrees
-relative to the last accepted orientation. Calls use the existing SDK session,
-outside the realtime loop, at most once per 100 ms per arm. Invalid or stale
-samples are not sent; a controller error leaves the last accepted orientation
-unchanged. Disabling stops future calls; it does not undo a setting already
-accepted by the controller. A missing stream is logged, not treated as an
-automatic motion interlock. Verify the source and controller axis conventions
-before enabling it on powered hardware.
+```yaml
+hardware:
+  rokae_dynamic_gravity: "off"   # off | external | body
+```
+
+- `off` (default): no pose input or calls to `updateGravity()`. The controller's
+  installation settings are left untouched. This does not undo a previously
+  accepted dynamic update.
+- `external`: start an independent pose estimator before activating the arms.
+  It publishes a reliable `geometry_msgs/msg/PoseStamped`, such as
+  `/arm_base_pose`, carrying the orientation of `arm_base` in the reference
+  convention expected by the controller, with its acquisition timestamp.
+  The driver ignores translation and `header.frame_id`.
+- `body`: start normally using the controller's existing installation settings.
+  After activation, the driver listens directly to the existing
+  `base_footprint → arm_base` TF and starts sending updates only once that TF is
+  fresh. It does not read the waist hardware or use `/arm_base_pose`. This
+  assumes a level chassis; it cannot measure chassis tilt. The standalone
+  dual-arm launch does not support this mode.
+
+Only `external` gates startup: it requires at least four fresh, strictly
+increasing samples spanning at least 250 ms, with no gap over 200 ms and
+within 1 degree of the first sample. Each wait has a 5-second timeout. First
+`updateGravity()` runs after power-on and must succeed before realtime motion
+starts. `body` does not gate startup and may be active before any dynamic
+update has succeeded.
+
+In either enabled mode, `gravity_update_enabled` defaults to `true` on each
+arm. Each arm composes the input orientation with `gravity_mount_rpy`
+(relative to `arm_base`, space-separated radians), then sends SDK RPY at most
+once per 100 ms per arm, outside the realtime loop. The first valid pose is
+sent regardless of angle; later updates require at least 0.1 degrees change
+from the last accepted orientation. Zero-stamped, future, repeated, or stale
+inputs (over 250 ms old) do not produce new updates. Disabling runtime updates
+does not undo the last accepted setting. Loss of input after activation is
+logged; it is not an automatic motion interlock.
+
+For custom descriptions, pass `dynamic_gravity_enabled=true`, the
+`gravity_mount_rpy` and `gravity_pose_source` (`external` or `body`) to the
+hardware plugin. Set `gravity_pose_topic` only for `external`.
