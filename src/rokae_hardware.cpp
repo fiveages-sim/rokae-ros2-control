@@ -1429,7 +1429,7 @@ namespace rokae_ros2_control {
             }
 
             // 设置运动控制模式为实时模式
-            arm_robot_->setRtNetworkTolerance(20, ec);
+            arm_robot_->setRtNetworkTolerance(90, ec);
             if (ec) throw std::runtime_error("Failed to set realtime network tolerance: " + ec.message());
             arm_robot_->setMotionControlMode(rokae::MotionControlMode::RtCommand, ec);
             if (ec) {
