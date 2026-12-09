@@ -58,14 +58,14 @@ inline std::optional<CartesianStiffness> parseCartesianImpedance(const std::stri
 template<class Controller>
 void startCartesianImpedance(Controller &controller, const CartesianStiffness &stiffness,
                              const std::function<rokae::JointPosition()> &callback) {
-    constexpr std::array<double, 16> identity_frame{
-        1.0, 0.0, 0.0, 0.0,
-        0.0, 1.0, 0.0, 0.0,
+    constexpr std::array<double, 16> _frame{
         0.0, 0.0, 1.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        -1.0, 0.0, 0.0, 0.0,
         0.0, 0.0, 0.0, 1.0,
     };
     std::error_code ec;
-    controller.setFcCoor(identity_frame, rokae::FrameType::world, ec);
+    controller.setFcCoor(_frame, rokae::FrameType::world, ec);
     if (ec) throw std::system_error(ec, "setFcCoor(world)");
     controller.setCartesianImpedance(stiffness, ec);
     if (ec) throw std::system_error(ec, "setCartesianImpedance");
