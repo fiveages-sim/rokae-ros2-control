@@ -168,10 +168,10 @@ namespace rokae_ros2_control {
         std::string arm_ip_; // 机械臂IP地址
         std::string local_ip_; // 本地IP地址
         size_t arm_joint_count_; // 机械臂关节数量（排除夹爪）
-        std::string ctrl_mode_; // "POSITION" or "JOINT_IMPEDANCE"
-        bool use_impedance_control_; // 是否使用阻抗控制模式
+        rokae::RtControllerMode ctrl_mode_{rokae::RtControllerMode::jointPosition};
         int rt_cpu_affinity_{-1}; // 实时控制线程 CPU 绑定（-1 表示不绑定）
         std::array<double, 7> joint_impedance_; // 关节阻抗系数（Nm/rad）
+        std::array<double, 6> cartesian_impedance_{}; // XYZ: N/m; RxRyRz: Nm/rad
         rokae::Load load_; // 机器人法兰端负载参数
         std::string load_profile_; // 负载参数来源，用于启动日志
 
@@ -269,13 +269,11 @@ namespace rokae_ros2_control {
         // Stop the complete startup group in phases before releasing any SDK.
         bool shutdownRobot(bool fault_group = false);
 
-        void declareControlParameters(
+        bool declareControlParameters(
             const hardware_interface::HardwareComponentInterfaceParams &params);
 
         rcl_interfaces::msg::SetParametersResult paramCallback(
             const std::vector<rclcpp::Parameter> &params);
-
-        bool applyControlMode(const std::string &ctrl_mode);
 
         bool syncPositionCommandsToCurrentState(bool stopped_move);
 

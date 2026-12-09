@@ -8,7 +8,9 @@
 #include <tf2_ros/buffer.hpp>
 #include <tf2_ros/transform_broadcaster.hpp>
 #include <future>
-#include <string_view>
+#include <limits>
+#include "cartesian_impedance.h"
+#include <tuple>
 #include "fake_startup_helper.h"
 #include "shutdown_guard.h"
 
@@ -80,6 +82,7 @@ public:
     static bool running(const RokaeHardware& hardware) { return hardware.rt_control_running_; }
     static void setRunning(RokaeHardware& hardware, bool running) { hardware.rt_control_running_ = running; }
     static const std::array<double, 7>& impedance(const RokaeHardware& hardware) { return hardware.joint_impedance_; }
+    static const auto& cartesianImpedance(const RokaeHardware& hardware) { return hardware.cartesian_impedance_; }
     static bool joinable(const RokaeHardware& hardware) { return hardware.rt_control_thread_.joinable(); }
     static bool restartRequested(const RokaeHardware& hardware) { return hardware.rt_move_restart_requested_; }
     static rcl_interfaces::msg::SetParametersResult changeMode(RokaeHardware& hardware) {
@@ -361,6 +364,122 @@ TEST_F(RokaeStartup, StiffnessCanBeChangedAfterSwitchingToPosition) {
         rclcpp::Parameter("ctrl_mode", "JOINT_IMPEDANCE")}).successful);
 }
 
+TEST_F(RokaeStartup, CartesianModeCanStartWithDefaultOrExplicitStiffnessWithoutConnecting) {
+    for (const bool custom : {false, true}) {
+        RokaeHardware hardware;
+        auto p = parameters("cartesian_mode");
+        p.hardware_info.hardware_parameters["ctrl_mode"] = "cartesian_impedance";
+        const std::vector<double> maximum{3000, 3000, 3000, 300, 300, 300};
+        const std::vector<double> stiffness{500, 600, 700, 30, 40, 50};
+        if (custom) p.hardware_info.hardware_parameters["cartesian_impedance"] = "500,600,700,30,40,50";
+        ASSERT_EQ(hardware.init(p), hardware_interface::CallbackReturn::SUCCESS);
+        EXPECT_EQ(hardware.get_node()->get_parameter("ctrl_mode").as_string(), "CARTESIAN_IMPEDANCE");
+        const auto &expected = custom ? stiffness : maximum;
+        EXPECT_EQ(hardware.get_node()->get_parameter("cartesian_impedance").as_double_array(), expected);
+        const auto &stored = RokaeHardwareTestPeer::cartesianImpedance(hardware);
+        EXPECT_EQ(std::vector<double>(stored.begin(), stored.end()), expected);
+        EXPECT_FALSE(RokaeHardwareTestPeer::connected(hardware));
+    }
+}
+
+TEST_F(RokaeStartup, InvalidStartupCartesianConfigurationIsRejected) {
+    for (const char *value : {"", "1,2,3,4,5", "1,2,3,4,5,6,7", "1,2,3,4,5,301",
+                             "1,2,3,4,5,0", "1,2,3,4,5,nan", "1,2,3,4,5,6oops", "1,,2,3,4,5,6"}) {
+        SCOPED_TRACE(value);
+        RokaeHardware hardware;
+        auto p = parameters("invalid_cartesian");
+        p.hardware_info.hardware_parameters["ctrl_mode"] = "CARTESIAN_IMPEDANCE";
+        p.hardware_info.hardware_parameters["cartesian_impedance"] = value;
+        EXPECT_EQ(hardware.init(p), hardware_interface::CallbackReturn::ERROR);
+        EXPECT_FALSE(RokaeHardwareTestPeer::connected(hardware));
+    }
+    RokaeHardware hardware;
+    auto p = parameters("invalid_mode");
+    p.hardware_info.hardware_parameters["ctrl_mode"] = "CARTESIAN_IMPEDNACE";
+    EXPECT_EQ(hardware.init(p), hardware_interface::CallbackReturn::ERROR);
+}
+
+TEST_F(RokaeStartup, CartesianStiffnessChangesOnlyInPositionAndSeparateFromModeSwitch) {
+    RokaeHardware hardware;
+    ASSERT_EQ(hardware.init(parameters("cartesian_update")), hardware_interface::CallbackReturn::SUCCESS);
+    const auto node = hardware.get_node();
+    const std::vector<double> stiffness{100, 200, 300, 10, 20, 30};
+    const rclcpp::Parameter update("cartesian_impedance", stiffness);
+    const rclcpp::Parameter cartesian("ctrl_mode", "CARTESIAN_IMPEDANCE");
+    const rclcpp::Parameter position("ctrl_mode", "POSITION");
+    EXPECT_FALSE(node->set_parameters_atomically({update, cartesian}).successful);
+    EXPECT_FALSE(node->set_parameters_atomically({cartesian, update}).successful);
+    for (const auto &bad : {std::vector<double>{1.0}, std::vector<double>{1, 2, 3, 4, 5, 301},
+                            std::vector<double>{1, 2, 3, 4, 5, std::numeric_limits<double>::quiet_NaN()},
+                            std::vector<double>{1, 2, 3, 4, 5, std::numeric_limits<double>::infinity()}}) {
+        EXPECT_FALSE(node->set_parameters_atomically({rclcpp::Parameter("cartesian_impedance", bad)}).successful);
+    }
+    EXPECT_TRUE(node->set_parameters_atomically({update}).successful);
+    EXPECT_EQ(RokaeHardwareTestPeer::cartesianImpedance(hardware),
+              (std::array<double, 6>{100, 200, 300, 10, 20, 30}));
+    ASSERT_TRUE(node->set_parameters_atomically({cartesian}).successful);
+    for (const bool running : {false, true}) {
+        RokaeHardwareTestPeer::setRunning(hardware, running);
+        EXPECT_FALSE(node->set_parameters_atomically({update}).successful);
+        EXPECT_FALSE(node->set_parameters_atomically({position, update}).successful);
+        EXPECT_FALSE(node->set_parameters_atomically({update, position}).successful);
+        EXPECT_EQ(node->get_parameter("cartesian_impedance").as_double_array(), stiffness);
+        EXPECT_EQ(node->get_parameter("ctrl_mode").as_string(), "CARTESIAN_IMPEDANCE");
+        EXPECT_EQ(RokaeHardwareTestPeer::running(hardware), running);
+        EXPECT_FALSE(RokaeHardwareTestPeer::restartRequested(hardware));
+        EXPECT_FALSE(RokaeHardwareTestPeer::faulted(hardware));
+    }
+    RokaeHardwareTestPeer::setRunning(hardware, false);
+    EXPECT_TRUE(node->set_parameters_atomically({position}).successful);
+    EXPECT_TRUE(node->set_parameters_atomically({update}).successful);
+}
+
+struct CartesianSdkProbe {
+    bool reject_stiffness{};
+    bool reject_mode{};
+    std::vector<std::string> calls;
+    detail::CartesianStiffness configured{};
+    void setCartesianImpedance(const detail::CartesianStiffness &values, std::error_code &ec) {
+        calls.emplace_back("stiffness");
+        configured = values;
+        if (reject_stiffness) ec = std::make_error_code(std::errc::invalid_argument);
+    }
+    void setControlLoop(const std::function<rokae::JointPosition()> &callback, int priority, bool read_state) {
+        calls.emplace_back("joint_callback");
+        EXPECT_TRUE(callback);
+        EXPECT_EQ(priority, 50);
+        EXPECT_TRUE(read_state);
+    }
+    void startMove(rokae::RtControllerMode mode) {
+        calls.emplace_back("start_move");
+        EXPECT_EQ(mode, rokae::RtControllerMode::cartesianImpedance);
+        if (reject_mode) throw std::runtime_error("unsupported");
+    }
+};
+
+TEST(RokaeCartesianSdk, ConfiguresStiffnessAndJointCallbackBeforeStartingCartesianMode) {
+    CartesianSdkProbe controller;
+    const std::function<rokae::JointPosition()> callback = [] { return rokae::JointPosition(7); };
+    detail::startCartesianImpedance(controller, detail::kCartesianImpedanceMax, callback);
+    EXPECT_EQ(controller.configured, detail::kCartesianImpedanceMax);
+    EXPECT_EQ(controller.calls, (std::vector<std::string>{"stiffness", "joint_callback", "start_move"}));
+}
+
+TEST(RokaeCartesianSdk, RejectedStiffnessOrModeNeverStartsPositionMode) {
+    const std::function<rokae::JointPosition()> callback = [] { return rokae::JointPosition(7); };
+    CartesianSdkProbe controller;
+    controller.reject_stiffness = true;
+    EXPECT_THROW(detail::startCartesianImpedance(controller, detail::kCartesianImpedanceMax, callback),
+                 std::system_error);
+    EXPECT_EQ(controller.calls, (std::vector<std::string>{"stiffness"}));
+    controller.calls.clear();
+    controller.reject_stiffness = false;
+    controller.reject_mode = true;
+    EXPECT_THROW(detail::startCartesianImpedance(controller, detail::kCartesianImpedanceMax, callback),
+                 std::runtime_error);
+    EXPECT_EQ(controller.calls, (std::vector<std::string>{"stiffness", "joint_callback", "start_move"}));
+}
+
 TEST_F(RokaeStartup, FailedRightActivationRollsBackLoadedAndActiveSiblings) {
     RokaeHardware left, right, independent;
     ASSERT_EQ(left.init(parameters("left")), hardware_interface::CallbackReturn::SUCCESS);
@@ -516,14 +635,20 @@ TEST_F(RokaeStartup, ConcurrentFeedbackAndReadKeepPositionVelocityAndEffortCoher
     producer.join();
 }
 
-class RokaeModeSwitch : public RokaeStartup, public ::testing::WithParamInterface<const char*> {
+class RokaeModeSwitch : public RokaeStartup,
+                        public ::testing::WithParamInterface<std::tuple<const char*, const char*>> {
 protected:
-    const char* initialMode() const {
-        return std::string_view(GetParam()) == "POSITION" ? "JOINT_IMPEDANCE" : "POSITION";
-    }
+    const char* initialMode() const { return std::get<0>(GetParam()); }
+    const char* targetMode() const { return std::get<1>(GetParam()); }
 };
 
-INSTANTIATE_TEST_SUITE_P(BothModes, RokaeModeSwitch, ::testing::Values("POSITION", "JOINT_IMPEDANCE"));
+INSTANTIATE_TEST_SUITE_P(AllModePairs, RokaeModeSwitch, ::testing::Values(
+    std::make_tuple("POSITION", "JOINT_IMPEDANCE"),
+    std::make_tuple("JOINT_IMPEDANCE", "POSITION"),
+    std::make_tuple("POSITION", "CARTESIAN_IMPEDANCE"),
+    std::make_tuple("CARTESIAN_IMPEDANCE", "POSITION"),
+    std::make_tuple("JOINT_IMPEDANCE", "CARTESIAN_IMPEDANCE"),
+    std::make_tuple("CARTESIAN_IMPEDANCE", "JOINT_IMPEDANCE")));
 
 TEST_P(RokaeModeSwitch, StartsAtMeasuredPositionAndDiscardsPreviousTargets) {
     RokaeHardware hardware;
@@ -541,9 +666,9 @@ TEST_P(RokaeModeSwitch, StartsAtMeasuredPositionAndDiscardsPreviousTargets) {
     ASSERT_EQ(hardware.write(rclcpp::Time{}, period), hardware_interface::return_type::OK);
 
     const auto change = hardware.get_node()->set_parameters_atomically({
-        rclcpp::Parameter("ctrl_mode", GetParam())});
+        rclcpp::Parameter("ctrl_mode", targetMode())});
     ASSERT_TRUE(change.successful) << change.reason;
-    EXPECT_EQ(hardware.get_node()->get_parameter("ctrl_mode").as_string(), GetParam());
+    EXPECT_EQ(hardware.get_node()->get_parameter("ctrl_mode").as_string(), targetMode());
     RokaeHardwareTestPeer::Command target;
     bool send_anchor = RokaeHardwareTestPeer::reseed(hardware, target);
     ASSERT_TRUE(send_anchor);
@@ -585,7 +710,7 @@ TEST_P(RokaeModeSwitch, StaleOrMissingStateRejectsSwitchWithoutChangingCommands)
         RokaeHardwareTestPeer::activateForTest(hardware);
         const auto previous = RokaeHardwareTestPeer::commands(hardware);
         const auto result = hardware.get_node()->set_parameters_atomically({
-            rclcpp::Parameter("ctrl_mode", GetParam())});
+            rclcpp::Parameter("ctrl_mode", targetMode())});
         EXPECT_FALSE(result.successful);
         EXPECT_EQ(hardware.get_node()->get_parameter("ctrl_mode").as_string(), initialMode());
         EXPECT_EQ(RokaeHardwareTestPeer::commands(hardware), previous);
@@ -606,7 +731,7 @@ TEST_P(RokaeModeSwitch, FailedSyncAfterMoveStopCannotResumeOldCommands) {
     RokaeHardwareTestPeer::activateForTest(hardware);
     RokaeHardwareTestPeer::setRunning(hardware, true);
     const auto result = hardware.get_node()->set_parameters_atomically({
-        rclcpp::Parameter("ctrl_mode", GetParam())});
+        rclcpp::Parameter("ctrl_mode", targetMode())});
     EXPECT_FALSE(result.successful);
     EXPECT_TRUE(RokaeHardwareTestPeer::faulted(hardware));
     EXPECT_FALSE(RokaeHardwareTestPeer::running(hardware));

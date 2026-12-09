@@ -5,6 +5,7 @@
 #include "rokae_ros2_control/erg32_gripper.h"
 #include "rokae_ros2_control/linkerhand.h"
 #include "gravity_orientation.h"
+#include "cartesian_impedance.h"
 #include "shutdown_guard.h"
 #include "startup_reset.h"
 #include <pluginlib/class_list_macros.hpp>
@@ -101,7 +102,9 @@ namespace rokae_ros2_control {
             rclcpp::executors::SingleThreadedExecutor executor_;
         };
 
-        std::string normalizeControlMode(const std::string &mode) {
+        using Mode = rokae::RtControllerMode;
+
+        std::optional<Mode> parseControlMode(const std::string &mode) {
             std::string normalized = mode;
             std::transform(normalized.begin(), normalized.end(), normalized.begin(),
                            [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
@@ -110,11 +113,29 @@ namespace rokae_ros2_control {
                                [](unsigned char c) { return std::isspace(c) || c == '-'; }),
                 normalized.end());
 
-            if (normalized == "JOINTIMPEDANCE") {
-                return "JOINT_IMPEDANCE";
+            if (normalized == "POSITION") return Mode::jointPosition;
+            if (normalized == "JOINT_IMPEDANCE" || normalized == "JOINTIMPEDANCE") {
+                return Mode::jointImpedance;
             }
-            return normalized;
+            if (normalized == "CARTESIAN_IMPEDANCE" || normalized == "CARTESIANIMPEDANCE") {
+                return Mode::cartesianImpedance;
+            }
+            return std::nullopt;
         }
+
+        const char *controlModeName(Mode mode) {
+            switch (mode) {
+                case Mode::jointPosition: return "POSITION";
+                case Mode::jointImpedance: return "JOINT_IMPEDANCE";
+                case Mode::cartesianImpedance: return "CARTESIAN_IMPEDANCE";
+                default: return "UNKNOWN";
+            }
+        }
+
+        constexpr char kControlModeError[] = "ctrl_mode must be POSITION, JOINT_IMPEDANCE or CARTESIAN_IMPEDANCE";
+        constexpr char kCartesianImpedanceError[] =
+            "cartesian_impedance must have six finite positive values [X,Y,Z,Rx,Ry,Rz] "
+            "with maxima [3000,3000,3000,300,300,300]";
 
         std::vector<double> parseDoubleArrayLoose(
             const std::string &str,
@@ -515,18 +536,16 @@ namespace rokae_ros2_control {
         }
 
         // 初始化控制模式标志。启动模式只由 ctrl_mode 参数决定，默认 POSITION。
-        use_impedance_control_ = false;
-        ctrl_mode_ = "POSITION";
         std::fill(joint_impedance_.begin(), joint_impedance_.end(), 0.0);
 
-        declareControlParameters(params);
+        if (!declareControlParameters(params)) return hardware_interface::CallbackReturn::ERROR;
 
         RCLCPP_INFO(get_node()->get_logger(), "==============================================");
         RCLCPP_INFO(get_node()->get_logger(), "RokaeHardware initialized successfully");
         RCLCPP_INFO(get_node()->get_logger(), "  Arm IP: %s", arm_ip_.c_str());
         RCLCPP_INFO(get_node()->get_logger(), "  Local IP: %s", local_ip_.c_str());
         RCLCPP_INFO(get_node()->get_logger(), "  Number of joints: %d", joint_count);
-        RCLCPP_INFO(get_node()->get_logger(), "  Control mode: %s", ctrl_mode_.c_str());
+        RCLCPP_INFO(get_node()->get_logger(), "  Control mode: %s", controlModeName(ctrl_mode_));
         RCLCPP_INFO(get_node()->get_logger(), "  CPU affinity: rt=%d", rt_cpu_affinity_);
         RCLCPP_INFO(get_node()->get_logger(),
                     "  Command filter: %s (v=%.3f rad/s, a=%.3f rad/s^2, j=%.3f rad/s^3)",
@@ -737,7 +756,7 @@ namespace rokae_ros2_control {
                     load_.inertia[0], load_.inertia[1], load_.inertia[2]);
     }
 
-    void RokaeHardware::declareControlParameters(
+    bool RokaeHardware::declareControlParameters(
         const hardware_interface::HardwareComponentInterfaceParams &params) {
         const auto default_joint_impedance = [this]() {
             std::vector<double> values(arm_joint_count_, 0.0);
@@ -795,22 +814,48 @@ namespace rokae_ros2_control {
             joint_impedance_[i] = joint_impedance_param[i];
         }
 
-        std::string ctrl_mode = ctrl_mode_;
-        if (auto it = params.hardware_info.hardware_parameters.find("ctrl_mode");
+        const auto &cartesian_max = detail::kCartesianImpedanceMax;
+        std::vector<double> cartesian_impedance_param(cartesian_max.begin(), cartesian_max.end());
+        if (auto it = params.hardware_info.hardware_parameters.find("cartesian_impedance");
             it != params.hardware_info.hardware_parameters.end()) {
-            ctrl_mode = normalizeControlMode(it->second);
+            const auto parsed = detail::parseCartesianImpedance(it->second);
+            if (!parsed) {
+                RCLCPP_ERROR(get_node()->get_logger(), "%s", kCartesianImpedanceError);
+                return false;
+            }
+            cartesian_impedance_param.assign(parsed->begin(), parsed->end());
         }
+
+        if (!get_node()->has_parameter("cartesian_impedance")) {
+            get_node()->declare_parameter<std::vector<double>>("cartesian_impedance", cartesian_impedance_param);
+        }
+        const auto cartesian_param = get_node()->get_parameter("cartesian_impedance");
+        if (cartesian_param.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE_ARRAY ||
+            !detail::validCartesianImpedance(cartesian_param.as_double_array())) {
+            RCLCPP_ERROR(get_node()->get_logger(), "%s", kCartesianImpedanceError);
+            return false;
+        }
+        const auto &values = cartesian_param.as_double_array();
+        std::copy(values.begin(), values.end(), cartesian_impedance_.begin());
 
         if (!get_node()->has_parameter("ctrl_mode")) {
-            get_node()->declare_parameter<std::string>("ctrl_mode", ctrl_mode);
-        } else if (get_node()->get_parameter("ctrl_mode").get_type() ==
-                   rclcpp::ParameterType::PARAMETER_STRING) {
-            ctrl_mode = normalizeControlMode(get_node()->get_parameter("ctrl_mode").as_string());
+            const auto it = params.hardware_info.hardware_parameters.find("ctrl_mode");
+            const auto initial_mode = it == params.hardware_info.hardware_parameters.end()
+                ? std::optional<Mode>(Mode::jointPosition) : parseControlMode(it->second);
+            if (!initial_mode) {
+                RCLCPP_ERROR(get_node()->get_logger(), "%s (got '%s')", kControlModeError, it->second.c_str());
+                return false;
+            }
+            get_node()->declare_parameter<std::string>("ctrl_mode", controlModeName(*initial_mode));
         }
-
-        if (!applyControlMode(ctrl_mode)) {
-            applyControlMode("POSITION");
+        const auto mode_param = get_node()->get_parameter("ctrl_mode");
+        const auto mode = mode_param.get_type() == rclcpp::ParameterType::PARAMETER_STRING
+            ? parseControlMode(mode_param.as_string()) : std::nullopt;
+        if (!mode) {
+            RCLCPP_ERROR(get_node()->get_logger(), "%s", kControlModeError);
+            return false;
         }
+        ctrl_mode_ = *mode;
 
         const auto read_hw_double = [&params](const std::string &name, double fallback) {
             const auto it = params.hardware_info.hardware_parameters.find(name);
@@ -838,7 +883,8 @@ namespace rokae_ros2_control {
 
         RCLCPP_INFO(get_node()->get_logger(),
                     "Dynamic control parameters ready: ctrl_mode=%s, joint_impedance size=%zu",
-                    ctrl_mode_.c_str(), joint_impedance_param.size());
+                    controlModeName(ctrl_mode_), joint_impedance_param.size());
+        return true;
     }
 
     rcl_interfaces::msg::SetParametersResult RokaeHardware::paramCallback(
@@ -852,11 +898,12 @@ namespace rokae_ros2_control {
             return result;
         }
 
-        bool ctrl_mode_changed = false;
         bool joint_impedance_changed = false;
+        bool cartesian_impedance_changed = false;
         bool tool_dynamics_changed = false;
-        std::string next_ctrl_mode = ctrl_mode_;
+        Mode next_ctrl_mode = ctrl_mode_;
         std::vector<double> next_joint_impedance;
+        std::vector<double> next_cartesian_impedance;
         const auto read_tool_param = [this](const std::string &name, double fallback) {
             if (!get_node()->has_parameter(name)) {
                 return fallback;
@@ -881,16 +928,15 @@ namespace rokae_ros2_control {
                     return result;
                 }
 
-                next_ctrl_mode = normalizeControlMode(param.as_string());
-                if (next_ctrl_mode != "POSITION" && next_ctrl_mode != "JOINT_IMPEDANCE") {
+                const auto mode = parseControlMode(param.as_string());
+                if (!mode) {
                     result.successful = false;
-                    result.reason = "ctrl_mode must be POSITION or JOINT_IMPEDANCE";
+                    result.reason = kControlModeError;
                     return result;
                 }
-
-                ctrl_mode_changed = next_ctrl_mode != ctrl_mode_;
+                next_ctrl_mode = *mode;
             } else if (param.get_name() == "joint_impedance") {
-                if (use_impedance_control_) {
+                if (ctrl_mode_ == Mode::jointImpedance) {
                     result.successful = false;
                     result.reason = "joint_impedance cannot be changed in JOINT_IMPEDANCE mode; "
                                     "switch to POSITION first";
@@ -917,6 +963,26 @@ namespace rokae_ros2_control {
                 }
 
                 joint_impedance_changed = true;
+            } else if (param.get_name() == "cartesian_impedance") {
+                if (ctrl_mode_ != Mode::jointPosition) {
+                    result.successful = false;
+                    result.reason = "cartesian_impedance can only be changed in POSITION mode";
+                    return result;
+                }
+                if (param.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE_ARRAY) {
+                    result.successful = false;
+                    result.reason = "cartesian_impedance must be a double array";
+                    return result;
+                }
+
+                next_cartesian_impedance = param.as_double_array();
+                if (!detail::validCartesianImpedance(next_cartesian_impedance)) {
+                    result.successful = false;
+                    result.reason = kCartesianImpedanceError;
+                    return result;
+                }
+
+                cartesian_impedance_changed = true;
             } else if (param.get_name() == "tool_torque" || param.get_name() == "tool_velocity") {
                 if (param.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE &&
                     param.get_type() != rclcpp::ParameterType::PARAMETER_INTEGER) {
@@ -944,8 +1010,14 @@ namespace rokae_ros2_control {
             }
         }
 
+        const bool ctrl_mode_changed = next_ctrl_mode != ctrl_mode_;
+        if (cartesian_impedance_changed && ctrl_mode_changed) {
+            result.successful = false;
+            result.reason = "change cartesian_impedance and ctrl_mode in separate requests";
+            return result;
+        }
         std::unique_lock<std::mutex> control_mode_lock(control_mode_mutex_, std::defer_lock);
-        if (ctrl_mode_changed || joint_impedance_changed) control_mode_lock.lock();
+        if (ctrl_mode_changed || joint_impedance_changed || cartesian_impedance_changed) control_mode_lock.lock();
         const bool restart_rt_move = rt_control_running_ && ctrl_mode_changed;
         if (restart_rt_move) {
             rt_move_restart_requested_ = true;
@@ -980,11 +1052,13 @@ namespace rokae_ros2_control {
             }
             RCLCPP_INFO(get_node()->get_logger(), "joint_impedance parameter updated");
         }
-
-        if (ctrl_mode_changed && !applyControlMode(next_ctrl_mode)) {
-            result.successful = false;
-            result.reason = "failed to apply ctrl_mode";
-            return result;
+        if (cartesian_impedance_changed) {
+            std::copy(next_cartesian_impedance.begin(), next_cartesian_impedance.end(), cartesian_impedance_.begin());
+            RCLCPP_INFO(get_node()->get_logger(), "cartesian_impedance parameter updated");
+        }
+        if (ctrl_mode_changed) {
+            ctrl_mode_ = next_ctrl_mode;
+            RCLCPP_INFO(get_node()->get_logger(), "Rokae ctrl_mode set to: %s", controlModeName(ctrl_mode_));
         }
 
         if (tool_dynamics_changed && gripper_) {
@@ -997,21 +1071,6 @@ namespace rokae_ros2_control {
         }
 
         return result;
-    }
-
-    bool RokaeHardware::applyControlMode(const std::string &ctrl_mode) {
-        const std::string normalized = normalizeControlMode(ctrl_mode);
-        if (normalized != "POSITION" && normalized != "JOINT_IMPEDANCE") {
-            RCLCPP_WARN(get_node()->get_logger(), "Invalid ctrl_mode value: %s", ctrl_mode.c_str());
-            return false;
-        }
-
-        ctrl_mode_ = normalized;
-        use_impedance_control_ = (ctrl_mode_ == "JOINT_IMPEDANCE");
-
-        RCLCPP_INFO(get_node()->get_logger(), "Rokae ctrl_mode set to: %s", ctrl_mode_.c_str());
-
-        return true;
     }
 
     bool RokaeHardware::syncPositionCommandsToCurrentState(bool stopped_move) {
@@ -1748,7 +1807,7 @@ namespace rokae_ros2_control {
             bool send_anchor = false;
             // startLoop(true) runs one move to completion before target and
             // filters can be reseeded for the next move.
-            const std::function callback = [this, &target, &send_anchor] {
+            const std::function<rokae::JointPosition()> callback = [this, &target, &send_anchor] {
                 // The SDK already updated this frame before entering the callback.
                 // Publish a complete frame without waiting for the ROS reader.
                 StateSnapshot snapshot;
@@ -1767,17 +1826,20 @@ namespace rokae_ros2_control {
                 return command;
             };
 
-            rt_controller_->setControlLoop(callback, 50, true);
-
             while (rt_control_running_) {
                 {
                     std::lock_guard<std::mutex> lock(control_mode_mutex_);
                     rt_move_restart_requested_ = false;
                     if (reseedPositionCommand(target)) send_anchor = true;
 
-                    const auto start_move_for_current_mode = [this]() {
-                        // 根据配置选择控制模式
-                        if (use_impedance_control_) {
+                    const auto start_move_for_current_mode = [this, &callback]() {
+                        if (ctrl_mode_ == Mode::cartesianImpedance) {
+                            detail::startCartesianImpedance(*rt_controller_, cartesian_impedance_, callback);
+                            RCLCPP_INFO(get_node()->get_logger(), "Started Cartesian impedance with joint position commands");
+                            return;
+                        }
+                        rt_controller_->setControlLoop(callback, 50, true);
+                        if (ctrl_mode_ == Mode::jointImpedance) {
                             // 阻抗控制模式：先设置阻抗参数，再启动阻抗控制
                             std::error_code ec;
                             rt_controller_->setJointImpedance(joint_impedance_, ec);
