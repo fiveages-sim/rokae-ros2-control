@@ -58,7 +58,7 @@ public:
      * @param robot 机器人对象
      * @return 是否初始化成功
      */
-    bool initialize(rokae::xMateErProRobot& robot) override;
+    bool initialize(rokae::ArRobot& robot) override;
 
     /**
      * @brief 更新夹爪状态（读取）- 在主循环中调用
@@ -138,7 +138,7 @@ private:
     std::condition_variable queue_cv_;       // 队列条件变量
     std::thread command_thread_;              // 后台命令处理线程
     std::atomic<bool> thread_running_ = false;  // 线程运行标志
-    rokae::xMateErProRobot* robot_ptr_ = nullptr;  // 机器人对象指针（用于后台线程）
+    rokae::ArRobot* robot_ptr_ = nullptr;  // 机器人对象指针（用于后台线程）
     
     // 状态读取及Modbus事务调度（异步，15Hz）
     struct StatusSnapshot {
@@ -170,7 +170,7 @@ private:
     /**
      * @brief Jodell电爪初始化（通过Modbus RTU）
      */
-    bool gripInit(rokae::xMateErProRobot& robot);
+    bool gripInit(rokae::ArRobot& robot);
 
     /**
      * @brief Jodell电爪运动控制（通过Modbus RTU）
@@ -179,7 +179,7 @@ private:
      * @param vel_set 速度设置 (0-255)
      * @param pos_set 位置设置 (0-255)
      */
-    void gripMove(rokae::xMateErProRobot& robot, int trq_set, int vel_set, int pos_set);
+    void gripMove(rokae::ArRobot& robot, int trq_set, int vel_set, int pos_set);
 
     /**
      * @brief 获取Jodell电爪初始化状态
@@ -187,20 +187,20 @@ private:
      * @param init_status 输出初始化状态
      * @return 是否初始化完成
      */
-    bool gripGetInitStatus(rokae::xMateErProRobot& robot, uint8_t& init_status, bool& init_finished);
+    bool gripGetInitStatus(rokae::ArRobot& robot, uint8_t& init_status, bool& init_finished);
 
     /**
      * @brief 获取Jodell电爪状态
      * @param robot 机器人对象
      * @param robot_stats 输出状态数据 [状态, 位置/错误, 力/速度]
      */
-    bool gripGetStatus(rokae::xMateErProRobot& robot, std::vector<int>& robot_stats);
+    bool gripGetStatus(rokae::ArRobot& robot, std::vector<int>& robot_stats);
 
     // 内部辅助方法 - 状态处理
     void updateStatusFromRegisters(const std::vector<int>& robot_stats);
     bool copyStatusSnapshot();
-    bool readStatusInternal(rokae::xMateErProRobot& robot);
-    void sendCommand(rokae::xMateErProRobot& robot, int pos_set, int trq_set, int vel_set);
+    bool readStatusInternal(rokae::ArRobot& robot);
+    void sendCommand(rokae::ArRobot& robot, int pos_set, int trq_set, int vel_set);
     
     // 后台线程处理函数
     void commandThreadFunction();

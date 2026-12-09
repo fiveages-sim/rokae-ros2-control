@@ -34,7 +34,7 @@ public:
     void stop() override;
     bool communicationStopped() const override { return !communication_thread_.joinable() && robot_ == nullptr; }
 
-    bool initialize(rokae::xMateErProRobot& robot) override;
+    bool initialize(rokae::ArRobot& robot) override;
     bool readStatusPeriodic() override { return initialized_; }
     bool writeCommandPeriodic() override;
 
@@ -86,7 +86,7 @@ private:
     std::condition_variable cv_;
     std::thread communication_thread_;
     std::atomic<bool> running_{false};
-    rokae::xMateErProRobot* robot_ = nullptr;
+    rokae::ArRobot* robot_ = nullptr;
 };
 
 } // namespace rokae_ros2_control

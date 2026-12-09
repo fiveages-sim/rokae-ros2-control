@@ -43,7 +43,7 @@ public:
         Config config);
     ~Ag2f90dGripper() override;
 
-    bool initialize(rokae::xMateErProRobot& robot) override;
+    bool initialize(rokae::ArRobot& robot) override;
     void stop() override;
     bool communicationStopped() const override { return !command_thread_.joinable() && robot_ptr_ == nullptr; }
     bool readStatusPeriodic() override;
@@ -83,11 +83,11 @@ private:
     static constexpr int TRIGGER_MOVE = 0x0001;
     static constexpr int OPEN_POS = 0;
 
-    bool gripInit(rokae::xMateErProRobot& robot);
-    bool gripMove(rokae::xMateErProRobot& robot, int pos_set);
-    bool writeSingleRegister(rokae::xMateErProRobot& robot, int reg, int value, const char* label);
-    bool gripGetPosition(rokae::xMateErProRobot& robot, int& pos_now_get);
-    void readStatusInternal(rokae::xMateErProRobot& robot);
+    bool gripInit(rokae::ArRobot& robot);
+    bool gripMove(rokae::ArRobot& robot, int pos_set);
+    bool writeSingleRegister(rokae::ArRobot& robot, int reg, int value, const char* label);
+    bool gripGetPosition(rokae::ArRobot& robot, int& pos_now_get);
+    void readStatusInternal(rokae::ArRobot& robot);
     void readStatusInBackground();
     void commandThreadFunction();
 
@@ -119,7 +119,7 @@ private:
     std::condition_variable queue_cv_;
     std::thread command_thread_;
     std::atomic<bool> thread_running_ = false;
-    rokae::xMateErProRobot* robot_ptr_ = nullptr;
+    rokae::ArRobot* robot_ptr_ = nullptr;
     std::mutex status_mutex_;
 };
 

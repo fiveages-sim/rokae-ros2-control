@@ -1416,7 +1416,7 @@ namespace rokae_ros2_control {
             RCLCPP_INFO(get_node()->get_logger(), "Runtime process watchdog armed before power-on for arm %s",
                         arm_ip_.c_str());
             // 初始化机器人
-            arm_robot_ = std::make_unique<rokae::xMateErProRobot>();
+            arm_robot_ = std::make_unique<rokae::ArRobot>();
             arm_robot_->connectToRobot(arm_ip_, local_ip_);
 
             RCLCPP_INFO(get_node()->get_logger(), "Connected to robot at %s", arm_ip_.c_str());

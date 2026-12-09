@@ -85,7 +85,7 @@ void Ag2f90dGripper::setToolDynamics(double normalized_torque, double normalized
     dynamics_dirty_ = true;
 }
 
-bool Ag2f90dGripper::initialize(rokae::xMateErProRobot& robot) {
+bool Ag2f90dGripper::initialize(rokae::ArRobot& robot) {
     stop();
     robot_ptr_ = &robot;
 
@@ -180,7 +180,7 @@ bool Ag2f90dGripper::writeCommandPeriodic() {
     return true;
 }
 
-bool Ag2f90dGripper::gripInit(rokae::xMateErProRobot& robot) {
+bool Ag2f90dGripper::gripInit(rokae::ArRobot& robot) {
     std::error_code ec;
     std::vector<int> init_set = {POWER_ON};
     robot.XPRWModbusRTUReg(config_.slave_id,
@@ -201,7 +201,7 @@ bool Ag2f90dGripper::gripInit(rokae::xMateErProRobot& robot) {
     return true;
 }
 
-bool Ag2f90dGripper::gripMove(rokae::xMateErProRobot& robot, int pos_set) {
+bool Ag2f90dGripper::gripMove(rokae::ArRobot& robot, int pos_set) {
     std::error_code ec;
     pos_set = std::clamp(pos_set, OPEN_POS, config_.close_pos);
 
@@ -275,7 +275,7 @@ bool Ag2f90dGripper::gripMove(rokae::xMateErProRobot& robot, int pos_set) {
 }
 
 bool Ag2f90dGripper::writeSingleRegister(
-    rokae::xMateErProRobot& robot,
+    rokae::ArRobot& robot,
     int reg,
     int value,
     const char* label) {
@@ -302,7 +302,7 @@ bool Ag2f90dGripper::writeSingleRegister(
     return true;
 }
 
-bool Ag2f90dGripper::gripGetPosition(rokae::xMateErProRobot& robot, int& pos_now_get) {
+bool Ag2f90dGripper::gripGetPosition(rokae::ArRobot& robot, int& pos_now_get) {
     std::error_code ec;
     std::vector<int> pos_now_get_vec = {0, 0};
     robot.XPRWModbusRTUReg(config_.slave_id,
@@ -337,7 +337,7 @@ bool Ag2f90dGripper::gripGetPosition(rokae::xMateErProRobot& robot, int& pos_now
     return true;
 }
 
-void Ag2f90dGripper::readStatusInternal(rokae::xMateErProRobot& robot) {
+void Ag2f90dGripper::readStatusInternal(rokae::ArRobot& robot) {
     int current_pos = -1;
     if (!gripGetPosition(robot, current_pos)) {
         return;

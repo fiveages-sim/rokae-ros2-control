@@ -622,7 +622,7 @@ public:
     double torque = 1.0, velocity = 1.0, storage = 0.0;
     int updates = 0;
     std::string name = "gripper_joint";
-    bool initialize(rokae::xMateErProRobot&) override { return false; }
+    bool initialize(rokae::ArRobot&) override { return false; }
     bool readStatusPeriodic() override { return false; }
     bool writeCommandPeriodic() override { return false; }
     bool hasGripper() const override { return true; }

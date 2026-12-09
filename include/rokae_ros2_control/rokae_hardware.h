@@ -176,7 +176,7 @@ namespace rokae_ros2_control {
         std::string load_profile_; // 负载参数来源，用于启动日志
 
         // xCoreSDK相关
-        std::unique_ptr<rokae::xMateErProRobot> arm_robot_;
+        std::unique_ptr<rokae::ArRobot> arm_robot_;
         std::shared_ptr<rokae::RtMotionControlCobot<7> > rt_controller_;
         // Armed before creating/powering the owned SDK session; shutdown hands
         // supervision to the bounded group guard before disarming this monitor.

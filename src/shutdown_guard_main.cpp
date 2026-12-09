@@ -24,7 +24,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 struct StartupResetBackend {
-    rokae::xMateErProRobot robot;
+    rokae::ArRobot robot;
     std::shared_ptr<rokae::RtMotionControlCobot<7>> rt;
     const char* remote{nullptr};
     bool claimed{false};
@@ -135,7 +135,7 @@ int powerOff(const char* remote, const char* local) {
     // process owns no other robot and the watchdog enforces its deadline.
     int result = EXIT_FAILURE;
     try {
-        rokae::xMateErProRobot robot;
+        rokae::ArRobot robot;
         robot.connectToRobot(remote, local);
         std::error_code ec;
         robot.setPowerState(false, ec);

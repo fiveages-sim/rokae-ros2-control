@@ -14,7 +14,7 @@ class RokaeGripperInterface {
 public:
     virtual ~RokaeGripperInterface() = default;
 
-    virtual bool initialize(rokae::xMateErProRobot& robot) = 0;
+    virtual bool initialize(rokae::ArRobot& robot) = 0;
     // Called before disconnecting/destroying the robot SDK. Return only after
     // all background SDK access has finished. Must tolerate repeated calls.
     virtual void stop() = 0;
