@@ -244,7 +244,10 @@ hardware:
 两套刚度独立，只会应用当前模式对应的参数。笛卡尔刚度的六轴顺序为 `[X, Y, Z, Rx, Ry, Rz]`，平移单位 `N/m`、
 旋转单位 `N·m/rad`；值必须有限、大于零且不超过对应默认上限。最大值不是
 真机调试推荐值；首次验收宜在无接触条件下、按下文方法先设置经设备确认的较低刚度，
-先确认目标固件支持关节角输入，并核对 TCP、负载及柔顺方向。
+先确认目标固件支持关节角输入，并核对 TCP、负载及柔顺方向。启动此模式前，
+驱动调用 `setFcCoor(4×4 单位矩阵, FrameType::world)`，不转换刚度数组。
+这里的 `world` 是 xCore 的坐标系，不保证与 ROS 的 `arm_base` 方向一致；
+左右臂应分别验证。
 
 运行时对各 Rokae 硬件节点分别切换（替换 `/YOUR_ROKAE_NODE`）：
 
@@ -259,7 +262,7 @@ ros2 param set /YOUR_ROKAE_NODE ctrl_mode POSITION
 切换前应停止上层轨迹并在确认新模式启动后重新发目标：驱动清理旧缓存，但不会取消上层仍在发布的轨迹。
 参数设置成功表示驱动接受请求，不代表控制柜已切换；可检查
 `Started Cartesian impedance with joint position commands` 日志，该日志表示
-`startMove()` 已被接受。SDK 拒绝刚度或启动时，按现有有界重试及故障锁定
+`startMove()` 已被接受。SDK 拒绝设置力控坐标系、设置刚度或启动时，按现有有界重试及故障锁定
 机制处理，不静默降级到位置控制。
 
 ## 5. Load Configuration

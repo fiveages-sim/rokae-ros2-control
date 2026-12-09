@@ -435,10 +435,17 @@ TEST_F(RokaeStartup, CartesianStiffnessChangesOnlyInPositionAndSeparateFromModeS
 }
 
 struct CartesianSdkProbe {
+    bool reject_frame{};
     bool reject_stiffness{};
     bool reject_mode{};
     std::vector<std::string> calls;
     detail::CartesianStiffness configured{};
+    void setFcCoor(const std::array<double, 16> &frame, rokae::FrameType type, std::error_code &ec) {
+        calls.emplace_back("force_frame");
+        EXPECT_EQ(type, rokae::FrameType::world);
+        EXPECT_EQ(frame, (std::array<double, 16>{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}));
+        if (reject_frame) ec = std::make_error_code(std::errc::invalid_argument);
+    }
     void setCartesianImpedance(const detail::CartesianStiffness &values, std::error_code &ec) {
         calls.emplace_back("stiffness");
         configured = values;
@@ -457,27 +464,34 @@ struct CartesianSdkProbe {
     }
 };
 
-TEST(RokaeCartesianSdk, ConfiguresStiffnessAndJointCallbackBeforeStartingCartesianMode) {
+TEST(RokaeCartesianSdk, ConfiguresWorldFrameStiffnessAndJointCallbackBeforeStartingCartesianMode) {
     CartesianSdkProbe controller;
     const std::function<rokae::JointPosition()> callback = [] { return rokae::JointPosition(7); };
-    detail::startCartesianImpedance(controller, detail::kCartesianImpedanceMax, callback);
-    EXPECT_EQ(controller.configured, detail::kCartesianImpedanceMax);
-    EXPECT_EQ(controller.calls, (std::vector<std::string>{"stiffness", "joint_callback", "start_move"}));
+    const detail::CartesianStiffness stiffness{100, 200, 300, 10, 20, 30};
+    detail::startCartesianImpedance(controller, stiffness, callback);
+    EXPECT_EQ(controller.configured, stiffness);
+    EXPECT_EQ(controller.calls, (std::vector<std::string>{"force_frame", "stiffness", "joint_callback", "start_move"}));
 }
 
-TEST(RokaeCartesianSdk, RejectedStiffnessOrModeNeverStartsPositionMode) {
+TEST(RokaeCartesianSdk, RejectedFrameStiffnessOrModeNeverStartsPositionMode) {
     const std::function<rokae::JointPosition()> callback = [] { return rokae::JointPosition(7); };
     CartesianSdkProbe controller;
+    controller.reject_frame = true;
+    EXPECT_THROW(detail::startCartesianImpedance(controller, detail::kCartesianImpedanceMax, callback),
+                 std::system_error);
+    EXPECT_EQ(controller.calls, (std::vector<std::string>{"force_frame"}));
+    controller.calls.clear();
+    controller.reject_frame = false;
     controller.reject_stiffness = true;
     EXPECT_THROW(detail::startCartesianImpedance(controller, detail::kCartesianImpedanceMax, callback),
                  std::system_error);
-    EXPECT_EQ(controller.calls, (std::vector<std::string>{"stiffness"}));
+    EXPECT_EQ(controller.calls, (std::vector<std::string>{"force_frame", "stiffness"}));
     controller.calls.clear();
     controller.reject_stiffness = false;
     controller.reject_mode = true;
     EXPECT_THROW(detail::startCartesianImpedance(controller, detail::kCartesianImpedanceMax, callback),
                  std::runtime_error);
-    EXPECT_EQ(controller.calls, (std::vector<std::string>{"stiffness", "joint_callback", "start_move"}));
+    EXPECT_EQ(controller.calls, (std::vector<std::string>{"force_frame", "stiffness", "joint_callback", "start_move"}));
 }
 
 TEST_F(RokaeStartup, FailedRightActivationRollsBackLoadedAndActiveSiblings) {
