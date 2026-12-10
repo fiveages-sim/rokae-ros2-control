@@ -443,7 +443,14 @@ struct CartesianSdkProbe {
     void setFcCoor(const std::array<double, 16> &frame, rokae::FrameType type, std::error_code &ec) {
         calls.emplace_back("force_frame");
         EXPECT_EQ(type, rokae::FrameType::world);
-        EXPECT_EQ(frame, (std::array<double, 16>{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}));
+        // This checks the SDK argument, not the physical compliance axes.
+        const std::array<double, 16> expected_frame{
+            0, 0, 1, 0,
+            0, 1, 0, 0,
+            -1, 0, 0, 0,
+            0, 0, 0, 1,
+        };
+        EXPECT_EQ(frame, expected_frame);
         if (reject_frame) ec = std::make_error_code(std::errc::invalid_argument);
     }
     void setCartesianImpedance(const detail::CartesianStiffness &values, std::error_code &ec) {
