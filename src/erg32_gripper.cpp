@@ -13,7 +13,7 @@ Erg32Gripper::Erg32Gripper(rclcpp::Logger logger, std::vector<std::string> joint
 
 Erg32Gripper::~Erg32Gripper() { stop(); }
 
-bool Erg32Gripper::initialize(rokae::xMateErProRobot& robot) {
+bool Erg32Gripper::initialize(rokae::ArRobot& robot) {
     stop();
     transfer_ = [this, &robot](int function, int address, std::vector<int>& values) {
         std::error_code ec;

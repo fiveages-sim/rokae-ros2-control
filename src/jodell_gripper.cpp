@@ -83,7 +83,7 @@ void JodellGripper::stop() {
 }
 
 
-bool JodellGripper::initialize(rokae::xMateErProRobot& robot) {
+bool JodellGripper::initialize(rokae::ArRobot& robot) {
     using Clock = std::chrono::steady_clock;
     stop();
 
@@ -244,7 +244,7 @@ bool JodellGripper::writeCommandPeriodic() {
     return false;
 }
 
-bool JodellGripper::gripInit(rokae::xMateErProRobot& robot) {
+bool JodellGripper::gripInit(rokae::ArRobot& robot) {
     using Clock = std::chrono::steady_clock;
     std::error_code ec;
     
@@ -277,7 +277,7 @@ bool JodellGripper::gripInit(rokae::xMateErProRobot& robot) {
     return true;
 }
 
-void JodellGripper::gripMove(rokae::xMateErProRobot& robot, int trq_set, int vel_set, int pos_set) {
+void JodellGripper::gripMove(rokae::ArRobot& robot, int trq_set, int vel_set, int pos_set) {
     std::error_code ec;
     
     // 构建控制数据
@@ -304,7 +304,7 @@ void JodellGripper::gripMove(rokae::xMateErProRobot& robot, int trq_set, int vel
 }
 
 bool JodellGripper::gripGetInitStatus(
-    rokae::xMateErProRobot& robot, uint8_t& init_get, bool& init_finished) {
+    rokae::ArRobot& robot, uint8_t& init_get, bool& init_finished) {
     std::error_code ec;
     int num_read = 1;
     std::vector init_get_vec = {-1};
@@ -330,7 +330,7 @@ bool JodellGripper::gripGetInitStatus(
     return true;
 }
 
-bool JodellGripper::gripGetStatus(rokae::xMateErProRobot& robot, std::vector<int>& robot_stats) {
+bool JodellGripper::gripGetStatus(rokae::ArRobot& robot, std::vector<int>& robot_stats) {
     std::error_code ec;
     int num_read = 3;
     robot_stats = {-1, -1, -1};
@@ -398,7 +398,7 @@ bool JodellGripper::copyStatusSnapshot() {
     return true;
 }
 
-bool JodellGripper::readStatusInternal(rokae::xMateErProRobot& robot) {
+bool JodellGripper::readStatusInternal(rokae::ArRobot& robot) {
     std::vector<int> robot_stats;
     if (!gripGetStatus(robot, robot_stats)) {
         return false;
@@ -446,7 +446,7 @@ void JodellGripper::readStatusInBackground() {
     }
 }
 
-void JodellGripper::sendCommand(rokae::xMateErProRobot& robot, int pos_set, int trq_set, int vel_set) {
+void JodellGripper::sendCommand(rokae::ArRobot& robot, int pos_set, int trq_set, int vel_set) {
     gripMove(robot, trq_set, vel_set, pos_set);
 }
 

@@ -19,6 +19,23 @@
 
 namespace rokae {
 
+/**
+ * @struct ServoBatchStatus
+ * @brief servoj 整段下发(sendCommandBatch)的控制器侧状态
+ * @note 典型用法：setServoJoint → startMove → sendCommandBatch → 轮询到 recved == 发出点数
+ */
+struct ServoBatchStatus {
+  bool active { false };    ///< 是否处于整段下发模式
+  bool finished { false };  ///< 队列已放空、正在收尾
+  uint32_t recved { 0 };    ///< 控制器已收到的整段下发点数（指令端口在 start_move 才打开，所以这之前恒为 0）
+  uint32_t queued { 0 };    ///< 控制器队列里还没执行的点数
+  uint32_t popped { 0 };    ///< 已经执行的点数
+  uint32_t overflow { 0 };  ///< 被拒收的点数（>0 = 轨迹被截断）
+  uint32_t expected { 0 };  ///< 控制器记下的本批声明总点数（sendCommandBatch 在第一包上带，0 = 未声明）
+  uint32_t batch_recved { 0 }; ///< 控制器实时线程已搬进队列的本批点数（发点过程中追着 recved 涨，发完两者相等）
+  double period_ms { 0 };   ///< 执行周期 [ms]（= setServoJoint 里声明的 ServoJ_T）
+};
+
  /// @cond DO_NOT_DOCUMENT
  // forward declaration
  class XService;
@@ -130,6 +147,26 @@ namespace rokae {
    template<class Command>
    void sendCommand(const Command &cmd);
 
+   /**
+    * @brief 批量发送整段关节位置命令，由控制器按 setServoJoint 设置的周期依次执行。
+    * @note 与逐点 sendCommand 的区别：逐点下发时"到达时刻即执行时刻"，客户端周期不准就直接进轨迹；
+    *       本接口把整段点位先交给控制器入队，再按 ServoJ_T 节拍出队，执行快慢只取决于 ServoJ_T。
+    *       调用顺序：setServoJoint() → startMove() → sendCommandBatch() → 查到 recved 齐全。
+    *       必须先 startMove：控制器的指令 UDP 端口和字段协商都写在 start_move 里，之前发的包收不到。
+    *       本接口为阻塞调用；点位不要调 setFinished()（那会立即结束本段运动）。
+    *       **点数量至少 3 个**：控制器需在 servoj 缓存里攒满 3 个点才进入 RUNNING
+    * @param[in] cmds 关节位置序列，按执行顺序排列（size() >= 3）
+    * @throw RealtimeControlException 命令发送网络异常；点数少于 3；或命令类型与控制模式不匹配
+    */
+   void sendCommandBatch(const std::vector<JointPosition> &cmds);
+
+   /**
+    * @brief 查询整段下发状态（发点后确认点位是否到位、执行中查进度）
+    * @param[out] st 状态
+    * @param[out] ec 错误码（查询失败时置位）
+    */
+   void getServoBatchStatus(ServoBatchStatus &st, error_code &ec) noexcept;
+
    // *********************************************************************
    // *****************        获取机器人实时状态数据        ******************
 
@@ -173,12 +210,59 @@ namespace rokae {
    int getStateData(const std::string &fieldName, R &data);
 
    // *******************          ServoJ相关          *********************
-
    /**
-    * @brief 通过实时模式sendCommand下发关节位置，开放调用周期、增益和前瞻时间的设置，且开启servoJ功能
-    * @param[in] ServoJ_T 下发关节位置时调用servoJ的周期, 单位s
-    * @param[in] ServoJ_Lookahead 前瞻时间，对下发关节位置后运动速度的限制, 单位s
-    * @param[in] ServoJ_Kp 控制增益
+    * @brief 启用老 servoJ 下发（三点差分速度 + 位置反馈），3 参数版本
+    *
+    * @note 与下面 5 参数版本是**重载**关系，靠参数个数区分：
+    *         3 个 double → 本接口（老内核）
+    *         5 个 double → 二阶跟踪内核
+    *       后调用的那个生效。不调用 = 行为与升级前完全一致。
+    *       效果：跟得紧、有位置反馈、能抗外力；对命令周期敏感。
+    *
+    *       **退出方式**：没有自动超时。停发后进减速（前馈置零、Kp 拉回），
+    *       但 servo 模式不会自己退出，必须客户调 stopServoJoint()。
+    *
+    * @param[in] ServoJ_T 用户下发周期
+    *                    - 类型：double，单位 s
+    *                    - 范围：建议 (0, 0.1]，典型 0.008 ~ 0.033
+    *                    - 含义：打算每隔多久调一次 sendCommand。控制器内部按 1ms 跑，
+    *                      T 决定滑窗缓冲区的时间尺度，也决定停发减速的阈值：
+    *                      连续 2×T 没包进减速。**不再自动退出**。
+    *                    - 调整效果：
+    *                        调大：正常停顿不容易被误判成减速，但真停发后也要等更久才开始减；
+    *                        调小：停发后更快减速；代价是客户正常换向/思考的停顿会被判成减速。
+    *                    - 建议：
+    *                        实时性要求高：0.008 ~ 0.012
+    *                        通用场景：0.020 ~ 0.033
+    *                        周期越小延迟越低，但对上位机算力要求越高
+    *                    - 注意：声明值要接近实际平均周期。
+    * @param[in] ServoJ_Lookahead 前瞻时间
+    *                    - 类型：double，单位 s
+    *                    - 范围：[0, 0.3]，典型 0 ~ 0.1
+    *                    - 含义：算速度时的分母 `v = Δq / lookahead`。
+    *                        = 0：用相邻指令的**实际时间间隔**算速度，适合周期稳定的场景；
+    *                        > 0：固定用这个值代替实际间隔，相当于假设每帧间距都是它。
+    *                    - 调整效果：
+    *                        调大：速度被压小、指令更平滑、抗差分噪声；
+    *                              代价是跟随更慢，匀速段落后，末端可能到不了位。
+    *                        调小：更跟手；代价是包间隔的抖动直接进速度，容易出现毛刺。
+    *                    - 建议：
+    *                        上位机调度稳定（RT Linux / 专用硬件）：设为 0，真实跟踪
+    *                        Windows 等非实时系统：设为 T，或 2×T ~ 3×T
+    *                    - 注意：声明值要接近实际平均周期。
+    * @param[in] ServoJ_Kp 位置反馈增益
+    *                    - 类型：double，无单位
+    *                    - 范围：[0, +∞)，典型 0 ~ 5
+    *                    - 含义：叠加位置误差反馈 `vel += kp × (target_last − current)`。
+    *                        = 0：纯前馈，完全依赖速度插补，运动流畅但末端误差不修正；
+    *                        > 0：用编码器反馈拉回累积误差。
+    *                    - 调整效果：
+    *                        调大：稳态误差消除快、抗外力强、末端更到位；
+    *                              代价是编码器噪声直接进速度指令，容易振、有异响。
+    *                        调小：指令平滑；代价是误差累积，重载或摩擦大时末端不到位。
+    *                    - 建议：默认从 1 开始；出现抖动就降低，位置跟随误差大就适当增大。
+    *                      重载、碰撞敏感的场合不要调大。
+    *
     * @param[out] ec 错误码
     */
    void setServoJoint(double ServoJ_T, double ServoJ_Lookahead, double ServoJ_Kp, error_code &ec) noexcept;
@@ -187,6 +271,93 @@ namespace rokae {
     * @brief 关闭servoJ功能，停止使用setServoJoint需要进行关闭
     */
    void stopServoJoint() noexcept;
+
+   // *******************      Servo 二阶跟踪下发     *********************
+
+   /**
+    * @brief 启用 servo 二阶跟踪下发（关节与笛卡尔同时生效）
+    *
+    * @note 与上面 3 参数版本（老 servoJ）是**重载**关系，靠参数个数区分：
+    *         3 个 double → 老内核（三点差分速度 + Kp 反馈）
+    *         5 个 double → 二阶跟踪内核
+    *       后调用的那个生效。不调用 = 行为与升级前完全一致。
+    *
+    *       效果：客户下发的低频位置点（典型 10~100Hz，周期可以抖）会被二阶系统插补成
+    *             1ms 的连续位置指令，关节速度和加速度连续。
+    *
+    *       **退出方式**：没有自动超时。停发后目标一直保持，二阶项收敛到最后一个点，
+    *       servo 模式不会自己退出，必须客户调 stopServoJoint()。
+    *       代价：客户进程崩了会一直占着 servo 模式，调用方必须自己保证退出。
+    *
+    *       代价：不读编码器反馈，重载/碰撞场景不会自动补偿。**不支持 sendCommandBatch**。
+    *
+    * @param[in] ServoJ_T 用户声明下发周期
+    *                    - 类型：double，单位 s
+    *                    - 范围：(0, 0.1]，典型 0.008 ~ 0.033
+    *                    - 含义：**只用于诊断，不影响运动**。
+    *                      停发后目标保持、二阶项自己收敛，**退出只靠 stopServoJoint**。
+    *
+    * @param[in] tau      跟踪时间常数
+    *                    - 类型：double，单位 s
+    *                    - 范围：[0.002, 1.0]，典型 0.02 ~ 0.15，默认 0.10
+    *                    - 含义：系统带宽 ωn = 1/τ。越小越硬、越跟手；越大越软、越平滑。
+    *                    - 调整效果：
+    *                        调大：输出更平滑、抗命令噪声、对周期抖动更不敏感；
+    *                              代价是跟随滞后变大（≈2ζτ），转弯变圆、末端收敛慢。
+    *                        调小：更跟手、滞后小；代价是容易振、对编码器和命令噪声敏感，
+    *                              小于 0.02 会明显抖动、有异响。
+    *                    - 建议：先 0.10 跑通；要跟手调到 0.03 ~ 0.05；要平滑调到 0.12 ~ 0.15。
+    *
+    * @param[in] zeta     阻尼比
+    *                    - 类型：double，无单位
+    *                    - 范围：(0, 5]，典型 1.0 ~ 1.5，默认 1.35
+    *                    - 含义：二阶系统的阻尼。1.0 是临界阻尼，越大越钝。
+    *                    - 调整效果：
+    *                        调大：过阻尼，无超调、更稳；代价是响应变慢、末端更晚到位。
+    *                        调小：响应快；代价是小于 1 会超调，远小于 1 会持续振荡。
+    *                    - 建议：1.2 ~ 1.4 之间微调；出现末端过冲就往大调，觉得太钝就往小调。
+    *
+    * @param[in] ffGain   速度前馈增益
+    *                    - 类型：double，无单位
+    *                    - 范围：[0, 1]，典型 0.7 ~ 1.0，默认 0.75
+    *                    - 含义：目标速度里有多少真正当前馈用。1.0 是全前馈，0 是纯 PD。
+    *                    - 调整效果：
+    *                        调大：匀速跟随误差小、轨迹更贴；代价是前馈冲击大，换向/急停更容易过冲。
+    *                        调小：保守、平滑；代价是明显的稳态滞后（匀速段落后目标）。
+    *                        = 0：纯 PD，只靠位置误差拉，滞后最大。
+    *                    - 建议：先 0.75；匀速段明显落后就加到 0.85 ~ 0.95；换向过冲就降到 0.6 ~ 0.7。
+    *
+    * @param[in] ffTau    前馈低通时间常数
+    *                    - 类型：double，单位 s
+    *                    - 范围：(0, 1]，典型 0.01 ~ 0.05，默认 0.025
+    *                    - 含义：目标速度进二阶系统前先做一阶低通，时间常数就是它。
+    *                    - 调整效果：
+    *                        调大：抗单包迟到、抗周期抖动更强，前馈更平滑；
+    *                              代价是换向、急停时前馈跟不上，滞后明显。
+    *                        调小：换向跟得紧；代价是单包迟到会变成速度尖刺（低通吸不住）。
+    *                    - 建议：网络稳定用 0.01 ~ 0.015；WiFi 或跨网段用 0.03 ~ 0.05。
+    *
+    * @param[out] ec      错误码；参数越界返回 parameter_exceed_limit，控制器不在 IDLE 返回非 0
+    *
+    * @note 默认值是一套实机验证过的保守参数，推荐先用默认，再按手感调 τ/ζ。
+    *       速度/加速度上限直接用机型配置，本接口不开放。
+    *       调用顺序与老接口相同：
+    *         setMotionControlMode(RtCommand) → setPowerState(true) → 本接口
+    *         → startMove(...) → sendCommand
+    */
+   void setServoJoint(double ServoJ_T, double tau, double zeta,
+                      double ffGain, double ffTau, error_code &ec) noexcept;
+
+   /**
+    * @brief 启用 servo 二阶跟踪下发，调参用默认值
+    *
+    * @note 等价于 setServoJoint(ServoJ_T, 0.10, 1.35, 0.75, 0.025, ec)。
+    *       没有自动超时，退出必须调 stopServoJoint()。
+    *
+    * @param[in] ServoJ_T 用户声明下发周期 [s]，范围 (0, 0.1]，**只用于迟到诊断**。
+    * @param[out] ec 错误码
+    */
+   void setServoJoint(double ServoJ_T, error_code &ec) noexcept;
 
    // *********************************************************************
    // ********************          其他操作            *********************
@@ -197,7 +368,6 @@ namespace rokae {
     */
    bool hasMotionError() noexcept;
 
-
   /**
    * @brief 绑定 _do_loop 实时线程到指定 CPU 核心
    * @param cpu CPU 核心编号 (0 ~ nproc-1), -1 表示不绑核
@@ -205,7 +375,6 @@ namespace rokae {
    */
   void setCpuAffinity(int cpu) noexcept;
 
-  
    /**
     * @brief 当错误发生后，自动恢复机器人。
     * @param[out] ec 错误码
@@ -216,7 +385,7 @@ namespace rokae {
     * @brief 设置接受数据超时等待时间，初始值为 3ms, 在setCallback() 之前调用生效
     * 说明: 若设备网络情况较好，并出现控制一段时间之后，发送的运动指令有延迟执行的现象，可适当将超时时间调大。
     * 效果与本地配置文件 xcoresdk_config.json "_timeout_" 相同, 会覆盖配置文件中设置的值。
-    * @param[in] timeout_ms 超时时间，单位ms, 范围 [1, 20], 建议不要超过10ms
+    * @param[in] timeout_ms 超时时间，单位ms, 范围 [2, 20], 建议不要超过10ms
     */
    void setLoopRecvDataTimeout(unsigned timeout_ms) noexcept;
 
@@ -248,8 +417,11 @@ namespace rokae {
     * @param[in] rtMode 控制模式
     * @note 1) 在startMove之前应将参数依次设置好，例如滤波阻抗参数等等，设置完成后再调用startMove()。
     * 在调用startMove后执行其他指令可能会失败，例如下电等操作。正确停止方法是调用stopMove。
+    * 2) 指令类型由 setControlLoop / sendCommand 的指令类型自动识别并打包：
+    * 关节位置/关节阻抗→JointPosition；笛卡尔位置→CartesianPosition；力矩→Torque。
+    * 笛卡尔阻抗额外支持 JointPosition 或 CartesianPosition（需先 setControlLoop 再 startMove）。
     * @throw RealtimeStateException 已经开始运动运动后重复调用
-    * @throw RealtimeParameterException 指定了不支持的控制模式
+    * @throw RealtimeParameterException 指定了不支持的控制模式，或指令类型与控制模式不匹配
     * @throw RealtimeControlException 控制器无法切换到该控制模式，多出现于切换到力控模式时
     */
    void startMove(RtControllerMode rtMode);
@@ -381,6 +553,9 @@ namespace rokae {
 
    /**
     * @brief 设置机器人控制器的滤波截止频率，用来平滑指令。允许的范围: 1 ~ 1000Hz, 建议设置为10 ~ 100Hz。
+    * @note 1) 不调用本接口时，SDK 会在 startMove() 之前自动按 50 / 50 / 50 Hz 设置一次底层滤波；
+    *       2) 调用过本接口则以调用值为准，再次调用会覆盖上一次的设定值；
+    *       3) 建议在 startMove() 之前设置， startMove() 之后再设可能不生效。
     * @param[in] jointFrequency 关节位置的滤波截止频率，单位: Hz
     * @param[in] cartesianFrequency 笛卡尔空间位置的滤波截止频率，单位: Hz
     * @param[in] torqueFrequency 关节力矩的滤波截止频率，单位: Hz

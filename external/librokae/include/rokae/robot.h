@@ -114,13 +114,13 @@ namespace rokae {
    void setOperateMode(OperateMode mode, error_code &ec) noexcept;
 
    /**
-    * @brief 重启工控机 注：在自动模式、下电状态、运动和非空闲状态不允许重启操作
+    * @brief 重启工控机 注：在自动模式、上电状态、运动和非空闲状态不允许重启操作
     * @param[out] ec 错误码
     */
    void rebootSystem(error_code& ec) noexcept;
 
    /**
-    * @brief 关闭工控机。在自动模式、下电状态、运动和非空闲状态不允许重启操作。控制柜断电后重新上电才能重新启动控制器软件。
+    * @brief 关闭工控机。在自动模式、上电状态、运动和非空闲状态不允许关闭操作。控制柜断电后重新上电才能重新启动控制器软件。
     * @param[out] ec 错误码
     */
    void shutdownSystem(error_code& ec) noexcept;
@@ -148,16 +148,16 @@ namespace rokae {
    // ******************           获取机器人位姿接口           ***************
 
    /**
-    * @brief 机器人当前轴角度, 机器人本体+外部轴, 单位: \f$[rad/m]\f$
-    * 外部轴导轨单位\f$[rad/m]\f$
+   * @brief 机器人当前轴角度, 机器人本体+外部轴。本体单位: rad
+   * 外部轴、导轨、附加轴单位: rad 或 m
     * @param[out] ec 错误码
     * @return 长度: \f$ \mathbb{R}^{DoF+ExJnt \times 1} \f$.
     */
    std::vector<double> jointPos(error_code &ec) noexcept;
 
    /**
-    * @brief 机器人当前关节速度, 机器人本体+外部轴, 单位: \f$[\frac{rad}{s}]\f$
-    * 外部轴导轨，单位\f$[\frac{m}{s}]\f$
+   * @brief 机器人当前关节速度, 机器人本体+外部轴。本体单位: rad/s
+   * 外部轴、导轨、附加轴单位: rad/s 或 m/s
     * @param[out] ec 错误码
     * @return 长度: \f$ \mathbb{R}^{DoF+ExJnt \times 1} \f$.
     */
@@ -201,6 +201,13 @@ namespace rokae {
     * @param[out] ec 错误码
     */
    void setBaseFrame(const Frame &frame, error_code &ec) noexcept;
+
+   /**
+    * @brief 动态设置机器人基坐标系姿态（仅旋转，用于重力/安装姿态等）
+    * @param[in] rpy 翻滚角、俯仰角、偏航角，单位弧度，长度须为 3
+    * @param[out] ec 错误码；长度不为 3 时为参数错误；否则与控制器返回的整型结果一致
+    */
+   void updateGravity(const std::vector<double> &rpy, error_code &ec) noexcept;
 
    /**
     * @brief 查询当前工具工件组信息
@@ -368,8 +375,9 @@ namespace rokae {
     * @note 在调用各运动控制接口之前, 须设置对应的控制模式。
     * @param[in] mode 模式
     * @param[out] ec 错误码
+    * @param[in] autoPwrOffOnRtChange 是否切换实时模式时自动下电
     */
-   void setMotionControlMode(MotionControlMode mode, error_code &ec) noexcept;
+   void setMotionControlMode(MotionControlMode mode, error_code &ec, bool autoPwrOffOnRtChange = true) noexcept;
 
    //  --------------    MotionControlMode::NrtCommand   ------------------
    //  ----------------         非实时运动指令              ------------------
@@ -389,9 +397,12 @@ namespace rokae {
    /**
     * @brief 暂停机器人运动; 暂停后可调用moveStart()继续运动。若需要完全停止，不再执行已添加的指令，可调用moveReset()
     * @note 目前支持stop2停止类型, 规划停止不断电, 参见StopLevel。
+    *       停止指令下发成功后，会轮询等待机器人离开运动状态(moving/jogging)；
+    *       若在 timeout_ms 内未回到停止状态，则 ec 置为 timeout。
     * @param[out] ec 错误码
+    * @param[in] timeout_ms 等待停稳超时时间，单位毫秒，默认 300；传 0 表示下发后不等待
     */
-   void stop(error_code &ec) noexcept;
+   void stop(error_code &ec, unsigned timeout_ms = 300) noexcept;
 
    /**
     * @brief 添加单条或多条运动指令, 添加后调用moveStart()开始运动
@@ -807,14 +818,14 @@ namespace rokae {
     *   机械单元固定名称             | fixed_name            | std::string
     *   机械单元类型                 | mech_link_type        | int
     *   自定义的机械单元名           | unit_name             | std::string
-    * 0：基座轴   1：变位机  2：伺服焊枪  3：法兰附加轴
+    *   机械单元类型：0：基座轴   1：变位机  2：伺服焊枪  3：法兰附加轴
     * @param[out] ec 错误码 参数名不存在或数据类型不匹配返回错误码
    */
    template<typename R>
    void getMechUnit(const std::string &name, const std::string& info, R &value, error_code &ec) noexcept;
 
    /**
-   * @brief 读取机械单元参数
+   * @brief 读取附加轴信息
    * @tparam R 参数类型
    * @param[in] name 参数名，axis1~axis6
    * @param[out] info 参数名，见value说明
@@ -837,7 +848,6 @@ namespace rokae {
     *   关节方向                     | joint_orient                | bool（true为正）
     *   是否坐标系标定               | coordinate_calibrated            |bool
     *   驱动器别名/固定名            | driver_name        | std::string
-    * 0：基座轴   1：变位机  2：伺服焊枪  3：法兰附加轴
     * @param[out] ec 错误码 参数名不存在或数据类型不匹配返回错误码
    */
    template<typename R>
@@ -921,6 +931,8 @@ namespace rokae {
 
    /// @cond DO_NOT_DOCUMENT
    BaseRobot();
+   bool writeZero() noexcept;
+   bool calibrateZero(bool update_rsc_encoder) noexcept;
    /// @endcond
 
   public:
@@ -950,7 +962,7 @@ namespace rokae {
    /**
     * @brief 创建机器人实例, 并连接机器人
     * @param[in] remoteIP 机器人IP地址
-    * @param[in] localIP 本机地址。实时模式下收发交互数据用，可不设置；PCB3/4轴机型不支持
+    * @param[in] localIP 本机地址。实时模式下收发交互数据用，可不设置；PCB3轴机型不支持
     * @throw NetworkException 网络连接错误
     * @throw ExecutionException 机器人实例与连接机型不符，或未授权SDK
     */
@@ -965,7 +977,7 @@ namespace rokae {
    /**
     * @brief 连接到机器人
     * @param remoteIP 机器人IP地址
-    * @param localIP 本机地址。实时模式下收发交互数据用，可不设置；PCB3/4轴机型不支持
+    * @param localIP 本机地址。实时模式下收发交互数据用，可不设置；PCB3轴机型不支持
     * @throw NetworkException 网络连接错误
     * @throw ExecutionException 机器人实例与连接机型不符，或未授权SDK
     */
@@ -1011,7 +1023,7 @@ namespace rokae {
 
    /**
     * @brief 坐标系标定 (N点标定)
-    * @param[in] type 坐标系类型，支持工具(FrameType::tool), 工件(FrameType::wobj), 基坐标系(FrameType::base)
+    * @param[in] type 坐标系类型，支持工具(FrameType::tool), 工件(FrameType::wobj), 基坐标系(FrameType::base),导轨基坐标系(FrameType::rail)
     * @note  各坐标系类型支持的标定方法及注意事项：
     *   1) 工具坐标系: 三点/四点/六点标定法
     *   2) 工件坐标系: 三点标定。标定结果不会相对用户坐标系做变换，即，若为外部工件，返回的结果是相对于基坐标系的。
@@ -1052,10 +1064,11 @@ namespace rokae {
    /**
     * @brief 获取当前软限位数值
     * @param[out] limits 各轴软限位 [下限, 上限]，单位: 弧度
+    * @param[out] reduced_limits 各轴缩减限位 [下限, 上限]，单位: 弧度
     * @param[out] ec 错误码
     * @return true - 已打开 | false - 已关闭
     */
-   bool getSoftLimit(std::array<double[2], DoF> &limits, error_code &ec) noexcept;
+   bool getSoftLimit(std::array<double[2], DoF> &limits, std::array<double[2], DoF> &reduced_limits, error_code &ec) noexcept;
 
    /**
     * @brief 设置软限位。软限位设定要求：
@@ -1067,8 +1080,9 @@ namespace rokae {
     * @param[in] limits 各轴[下限, 上限]，单位：弧度。
     *     1) 当limits为默认值时，视为仅打开软限位不修改数值; 不为默认值时，先修改软限位再打开
     *     2) 关闭软限位时不会修改限位数值
+    * @param[in] reduced_limits 各轴缩减限位 [下限, 上限]，单位: 弧度。各轴限位需要小于缩减限位
     */
-   void setSoftLimit(bool enable, error_code &ec, const std::array<double[2], DoF> &limits = {{DBL_MAX, DBL_MAX}}) noexcept;
+   void setSoftLimit(bool enable, error_code &ec, const std::array<double[2], DoF> &limits = {{DBL_MAX, DBL_MAX}}, const std::array<double[2], DoF> &reduced_limits = {{DBL_MAX, DBL_MAX}}) noexcept;
 
  };
 
@@ -1125,6 +1139,7 @@ namespace rokae {
    /**
     * @brief 运动指令-路径回放。
     * 和其它运动指令类似，调用replayPath之后，需调用moveStart才会开始运动。
+    * 调用前会查询已保存路径；名称不存在时同步返回 move_rec_path_nonexist(-60511)，不会入队。
     * @param[in] name 要回放的路径名称
     * @param[in] rate 回放速率, 应小于3.0, 1为路径原始速率。注意当速率大于1时，可能产生驱动器无法跟随错误
     * @param[out] ec 错误码
@@ -1192,7 +1207,7 @@ namespace rokae {
     * @param[in] fun_cmd 功能码 0x03 0x04 0x06 0x10
     * @param[in] reg_addr 寄存器地址 0-65535
     * @param[in] data_type 支持的数据类型  int32、int16、uint32、uint16
-    * @param[in] num 一次连续操作寄存器的个数 0-3，类型为int16/uint16时，最大为3；类型为int32/uint32、float时，最大为1，功能码为0x06时，此参数无效
+    * @param[in] num 一次连续操作寄存器的个数 0-3，类型为int16/uint16时，最大为3；类型为int32/uint32时，最大为1，功能码为0x06时，此参数无效
     * @param[in/out] data_array 发送或接收数据的数组，非const，功能码为0x06时，只使用此数组的数据[0],此时num的值无效，除了0x06功能码，大小需要与num匹配
     * @param[in] if_crc_reverse 是否改变CRC校验高低位，默认false，少数厂家末端工具需要反转
     * @param[out] ec 错误码
@@ -1231,12 +1246,20 @@ namespace rokae {
    void CANReceiveData(int timeout_ms, std::string data_type, CANFrame& recv_frame, std::error_code& ec) noexcept;
 
    /**
-    * @brief 接收CAN协议裸数据
+    * @brief 发送CAN协议裸数据
     * @param[in] data_type 支持的数据类型  int16、uint16、uint8
     * @param[in] send_frame 发送帧数据
     * @param[out] ec 错误码
     */
    void CANSendData(std::string data_type, const std::vector<CANFrame>& send_frame, error_code& ec) noexcept;
+
+   /**
+    * @brief 按序执行多组 CAN 收发（一发一收或一发多收），单次 RPC 完成整段序列
+    * @param[in] param 含 interval_ms 与 rw_frames；send_data 为原始字节，与 send_len 一致
+    * @param[out] recv_frames 每组发送对应的接收帧列表（原始字节）；解析失败时可能为部分数据
+    * @param[out] ec 错误码；成功时会被置为 success。返回组数/每组帧数是否与请求一致取决于控制器响应
+    */
+   void CANRwData(const CANRwParam& param, CANRwResult& recv_frames, error_code& ec) noexcept;
 
    /**
     * @brief 获取末端按键状态，不支持的机型会返回错误码
@@ -1313,7 +1336,7 @@ namespace rokae {
     * @note 除非重复调用此接口，客户端内部逻辑不会主动析构返回的对象，
     * 包括但不限于断开和机器人连接disconnectFromRobot()，切换到非实时运动控制模式等，但做上述操作之后再进行实时模式控制会产生异常。
     * @return 控制器对象
-    * @throw RealtimeControlException 创建RtMotionControl实例失败，由于网络问题
+    * @throw RealtimeControlException 创建RtMotionControl实例失败，或重复获取时重连RCI服务端失败
     * @throw ExecutionException 没有切换到实时运动控制模式
     */
    std::weak_ptr<RtMotionControlCobot<DoF>> getRtMotionController();
@@ -1401,15 +1424,16 @@ namespace rokae {
 
    /**
     * @brief 打开/关闭奇异点规避功能。只适用于部分机型:
-    *   1) 四轴锁定: 支持xMateCR和xMateSR机型；
-    *   2) 牺牲姿态: 支持所有协作六轴机型；
-    *   3) 轴空间插补: 不支持
+    *   1) 四轴锁定: 支持工业六轴，xMateCR和xMateSR六轴机型；
+    *   2) 牺牲姿态: 支持所有六轴机型；
+    *   3) 轴空间插补: 支持工业六轴机型
     * @param[in] method 奇异规避方式
     * @param[in] enable true - 打开功能 | false - 关闭;
     * 对于四轴锁定方式, 打开之前要确保4轴处于零位。
     * @param[in] limit 不同的规避方式，该参数含义分别为:
     *   1) 牺牲姿态: 允许的姿态误差, 范围 (0, PI*2], 单位弧度
-    *   2) 四轴锁定: 无参数
+    *   2) 轴空间插补：规避半径, 范围[0.005, 10], 单位米
+    *   3) 四轴锁定: 无参数
     * @param[out] ec 错误码
     */
    void setAvoidSingularity(AvoidSingularityMethod method, bool enable, double limit, error_code &ec) noexcept;
@@ -1421,6 +1445,18 @@ namespace rokae {
     * @return true - 已打开
     */
    bool getAvoidSingularity(AvoidSingularityMethod method, error_code &ec) noexcept;
+
+   /**
+    * @brief 一键写零。将当前轴角写为零点。
+    * @return true:成功；false：失败
+    */
+   bool writeZero() noexcept;
+
+   /**
+    * @brief 一键标定零点。协作机型在 RSC 状态下会同步更新编码器配置。
+    * @return true:成功；false：失败
+    */
+   bool calibrateZero() noexcept;
  };
 
  /**
@@ -1449,6 +1485,18 @@ namespace rokae {
     * @param ec 错误码
     */
    void enableCompletePostureLerp(bool enable, error_code& ec) noexcept;
+
+   /**
+    * @brief 一键写零。将当前轴角写为零点。
+    * @return true:成功；false：失败
+    */
+   bool writeZero() noexcept;
+
+   /**
+    * @brief 一键标定零点。协作机型在 RSC 状态下会同步更新编码器配置。
+    * @return true:成功；false：失败
+    */
+   bool calibrateZero() noexcept;
  };
 
  /**
@@ -1470,6 +1518,18 @@ namespace rokae {
     * @throw ExecutionException 机器人实例与连接机型不符，或未授权SDK
     */
    explicit xMateErProRobot(const std::string &remoteIP, const std::string& localIP = "");
+
+   /**
+    * @brief 一键写零。将当前轴角写为零点。
+    * @return true:成功；false：失败
+    */
+   bool writeZero() noexcept;
+
+   /**
+    * @brief 一键标定零点。协作机型在 RSC 状态下会同步更新编码器配置。
+    * @return true:成功；false：失败
+    */
+   bool calibrateZero() noexcept;
  };
 
  /**
@@ -1491,6 +1551,18 @@ namespace rokae {
     * @throw ExecutionException 机器人实例与连接机型不符，或未授权SDK
     */
    explicit ArRobot(const std::string &remoteIP, const std::string& localIP = "");
+
+   /**
+    * @brief 一键写零。将当前轴角写为零点。
+    * @return true:成功；false：失败
+    */
+   bool writeZero() noexcept;
+
+   /**
+    * @brief 一键标定零点。
+    * @return true:成功；false：失败
+    */
+   bool calibrateZero() noexcept;
  };
 
  /**
@@ -1536,7 +1608,7 @@ namespace rokae {
     * @note 除非重复调用此接口，客户端内部逻辑不会主动析构返回的对象，
     * 包括但不限于断开和机器人连接disconnectFromRobot()，切换到非实时运动控制模式等，但做上述操作之后再进行实时模式控制会产生异常。
     * @return 控制器对象
-    * @throw RealtimeControlException 创建RtMotionControl实例失败，由于网络问题
+    * @throw RealtimeControlException 创建RtMotionControl实例失败，或重复获取时重连RCI服务端失败
     * @throw ExecutionException 没有切换到实时运动控制模式
     */
    std::weak_ptr<RtMotionControlIndustrial<6>> getRtMotionController();
@@ -1570,6 +1642,20 @@ namespace rokae {
     */
    bool getAvoidSingularity(AvoidSingularityMethod method, error_code &ec) noexcept;
 
+   /**
+    * @brief 一键写零。将当前轴角写为零点。
+    * @note 会改写控制器零点，请在安全姿态下操作。
+    * @return true:成功；false：失败
+    */
+   bool writeZero() noexcept;
+
+   /**
+    * @brief 一键标定零点。
+    * @note 工业机型无 RSC，仅执行零点标定，不更新编码器配置。会改写控制器零点，请在安全姿态下操作。
+    * @return true:成功；false：失败
+    */
+   bool calibrateZero() noexcept;
+
   XCORESDK_DECLARE_IMPLD
  };
 
@@ -1590,11 +1676,25 @@ namespace rokae {
     * @throw NetworkException 网络连接异常
     */
    explicit PCB3Robot(const std::string &remoteIP);
+
+   /**
+    * @brief 一键写零。将当前轴角写为零点。
+    * @note 会改写控制器零点，请在安全姿态下操作。
+    * @return true:成功；false：失败
+    */
+   bool writeZero() noexcept;
+
+   /**
+    * @brief 一键标定零点。
+    * @note 工业机型无 RSC，仅执行零点标定，不更新编码器配置。会改写控制器零点，请在安全姿态下操作。
+    * @return true:成功；false：失败
+    */
+   bool calibrateZero() noexcept;
  };
 
  /**
   * @class PCB4Robot
-  * @brief PCB4轴机型
+  * @brief PCB4轴工业机型。支持一键写零 writeZero()、一键标定零点 calibrateZero()。
   */
  class XCORE_API PCB4Robot: public IndustrialRobot<4> {
   public:
@@ -1605,9 +1705,51 @@ namespace rokae {
 
    /**
     * @brief 创建PCB4机器人实例并连接
-    * @param remoteIP 机器人IP地址
+    * @param[in] remoteIP 机器人IP地址
+    * @param[in] localIP 本机地址。实时模式下收发交互数据用，使用实时运动控制模式时需要设置。
+    * @throw NetworkException 网络连接错误
+    * @throw ExecutionException 机器人实例与连接机型不符，或未授权SDK
     */
-   explicit PCB4Robot(const std::string &remoteIP);
+   explicit PCB4Robot(const std::string &remoteIP, const std::string &localIP = "");
+
+   /**
+    * @brief 析构
+    */
+   ~PCB4Robot();
+
+   /**
+    * @brief 一键写零。将当前4轴轴角写为零点。
+    * @note 会改写控制器零点，请在安全姿态下操作。
+    * @return true:成功；false：失败
+    */
+   bool writeZero() noexcept;
+
+   /**
+    * @brief 一键标定零点。
+    * @note PCB4 轴工业机型无 RSC，仅执行零点标定，不更新编码器配置。会改写控制器零点，请在安全姿态下操作。
+    * @return true:成功；false：失败
+    */
+   bool calibrateZero() noexcept;
+
+   /**
+    * @brief 创建实时运动控制类(RtMotionControlIndustrial)实例，通过此实例指针进行实时模式相关的操作。
+    * @note 除非重复调用此接口，客户端内部逻辑不会主动析构返回的对象，
+    * 包括但不限于断开和机器人连接disconnectFromRobot()，切换到非实时运动控制模式等，但做上述操作之后再进行实时模式控制会产生异常。
+    * @return 控制器对象
+    * @throw RealtimeControlException 创建RtMotionControl实例失败，或重复获取时重连RCI服务端失败
+    * @throw ExecutionException 没有切换到实时运动控制模式
+    */
+   std::weak_ptr<RtMotionControlIndustrial<4>> getRtMotionController();
+
+   /**
+    * @brief 设置发送实时运动指令网络延迟阈值。
+    * 请在切换到RtCommand模式前进行设置，否则不生效。
+    * @param[in] percent 允许的范围0 - 100
+    * @param[out] ec 错误码
+    */
+   void setRtNetworkTolerance(unsigned percent, error_code &ec) noexcept;
+
+  XCORESDK_DECLARE_IMPLD
  };
 
  /// @cond DO_NOT_DOCUMENT

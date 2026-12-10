@@ -22,6 +22,17 @@ cd ~/ros2_ws
 colcon build --packages-up-to rokae_ros2_control --symlink-install
 ```
 
+### Bundled xCore SDK
+
+The driver and `rokae_shutdown_guard` statically link xCore SDK
+`0.7.1.ar_14`. The Linux x86_64 and aarch64 bundles include the matching
+xMateModel, Placo, Orocos KDL and g3log archives; zlib is a system dependency.
+The bundled `libplaco_all.a` and `libxCoreSDK.so.0.7.1` omit upstream debug
+info. Updating the SDK requires rebuilding both targets with the matching
+headers; replacing the shared SDK library alone does not update the plugin.
+All three control modes use the same 1 ms `JointPosition` callback. The driver
+does not enable ServoJ or send `CartesianPosition` commands.
+
 ### Real-time state ownership
 
 The SDK receives state at a configured 1 ms interval. With
@@ -34,12 +45,13 @@ filter settings, receive timeout and realtime CPU affinity are unchanged.
 The obsolete `state_cpu_affinity` hardware parameter is ignored with a warning.
 
 Activation seeds the snapshot from the initial `jointPos()` RPC so that state
-is available before the first realtime write. Switching to `POSITION` uses a
-snapshot no older than 50 ms; if it is unavailable or stale, the driver queries
-`jointPos()` by RPC, checking the joint count and finite positions. It never
-invokes a second realtime state update. If a switch has already stopped the
-move and obtaining a valid position fails, the driver latches a fault instead
-of restarting with old commands. Shutdown joins the realtime loop before
+is available before the first realtime write. A mode change with no running
+move uses a snapshot no older than 50 ms, or queries `jointPos()` by RPC if the
+snapshot is missing or stale. A mode change that stops a running move always
+queries `jointPos()` after stopping. The driver checks the joint count and
+finite positions, then seeds the next move at the measured angles and discards
+queued commands from the previous move. If obtaining a valid position after
+stopping fails, the driver latches a fault instead of restarting with old commands. Shutdown joins the realtime loop before
 invalidating the snapshot and closing state reception.
 
 Deactivation, shutdown, cleanup and activation rollback stop every arm in the
@@ -206,6 +218,61 @@ ros2 launch ocs2_arm_controller full_body.launch.py robot:=fiveages_wce3 \
 同一原子参数请求中同时切出阻抗模式并修改刚度也会被拒绝。
 初始化时仍可通过配置指定刚度。
 
+### 笛卡尔阻抗（关节角命令）
+
+`CARTESIAN_IMPEDANCE` 使用控制柜的笛卡尔阻抗，ROS 仍写 7 个关节的
+`position` 命令（rad），SDK 每周期发送 `JointPosition`，不上发末端位姿。
+原有默认模式仍是 `POSITION`；不选新模式时，不向控制柜下发笛卡尔刚度。
+
+在 AR5 CCS、S2R、W2R 或 WCE3 的 Rokae 真机 profile 中可设置：
+
+```yaml
+hardware:
+  arm_hardware_driver: rokae
+  arm_ctrl_mode: cartesian_impedance
+```
+
+和现有的 `joint_impedance` 一样，`cartesian_impedance` 直接写在 Rokae xacro
+的硬件块里，不通过 YAML 或 xacro 参数覆盖。生成的 `ros2_control` URDF 为：
+
+```xml
+<param name="ctrl_mode">CARTESIAN_IMPEDANCE</param>
+<param name="joint_impedance">200,200,200,200,100,100,100</param>
+<param name="cartesian_impedance">3000,3000,3000,300,300,300</param>
+```
+
+两套刚度独立，只会应用当前模式对应的参数。笛卡尔刚度的六轴顺序为 `[X, Y, Z, Rx, Ry, Rz]`，平移单位 `N/m`、
+旋转单位 `N·m/rad`；值必须有限、大于零且不超过对应默认上限。最大值不是
+真机调试推荐值；首次验收宜在无接触条件下、按下文方法先设置经设备确认的较低刚度，
+先确认目标固件支持关节角输入，并核对 TCP、负载及柔顺方向。启动此模式前，
+驱动调用 `setFcCoor(..., FrameType::world)`，不转换刚度数组。
+当前真机测试中，修改传入的旋转矩阵未观察到力控方向变化。实测平移刚度轴对应为：
+
+| 物理方向 | 刚度轴 |
+|---|---|
+| 前后 | `Z` |
+| 左右 | `X` |
+| 上下 | `Y` |
+
+以上仅记录当前实测的轴对应关系，不代表正负方向，也不保证与 ROS 的
+`arm_base` 坐标轴一致。不同机型、固件或安装方式应重新验证。
+
+运行时对各 Rokae 硬件节点分别切换（替换 `/YOUR_ROKAE_NODE`）：
+
+```bash
+ros2 param set /YOUR_ROKAE_NODE ctrl_mode CARTESIAN_IMPEDANCE
+ros2 param set /YOUR_ROKAE_NODE ctrl_mode POSITION
+```
+
+`cartesian_impedance` 只能在已选 `POSITION` 时单独修改，不能和模式切换
+放在同一参数请求中；ROS 参数与 `joint_impedance` 一样是浮点数组（例如
+`'[3000.0, 3000.0, 3000.0, 300.0, 300.0, 300.0]'`），设置本身不会重启运动。
+切换前应停止上层轨迹并在确认新模式启动后重新发目标：驱动清理旧缓存，但不会取消上层仍在发布的轨迹。
+参数设置成功表示驱动接受请求，不代表控制柜已切换；可检查
+`Started Cartesian impedance with joint position commands` 日志，该日志表示
+`startMove()` 已被接受。SDK 拒绝设置力控坐标系、设置刚度或启动时，按现有有界重试及故障锁定
+机制处理，不静默降级到位置控制。
+
 ## 5. Load Configuration
 
 The plugin applies an xCoreSDK `setLoad()` setting when it initializes the
@@ -338,3 +405,48 @@ has been checked with configuration/conversion tests, not verified on hardware.
 Confirm initialization, acceleration/deceleration values, feedback word order,
 and physical motion with the actual device before production use. No iNexus or
 USB-Modbus 120S driver is added by this change.
+
+### Optional dynamic mounting gravity
+
+Set the mode in the machine profile when the description exposes this option:
+
+```yaml
+hardware:
+  rokae_dynamic_gravity: "off"   # off | external | body
+```
+
+- `off` (default): no pose input or calls to `updateGravity()`. The controller's
+  installation settings are left untouched. This does not undo a previously
+  accepted dynamic update.
+- `external`: start an independent pose estimator before activating the arms.
+  It publishes a reliable `geometry_msgs/msg/PoseStamped`, such as
+  `/arm_base_pose`, carrying the orientation of `arm_base` in the reference
+  convention expected by the controller, with its acquisition timestamp.
+  The driver ignores translation and `header.frame_id`.
+- `body`: start normally using the controller's existing installation settings.
+  After activation, the driver listens directly to the existing
+  `base_footprint → arm_base` TF and starts sending updates only once that TF is
+  fresh. It does not read the waist hardware or use `/arm_base_pose`. This
+  assumes a level chassis; it cannot measure chassis tilt. The standalone
+  dual-arm launch does not support this mode.
+
+Only `external` gates startup: it requires at least four fresh, strictly
+increasing samples spanning at least 250 ms, with no gap over 200 ms and
+within 1 degree of the first sample. Each wait has a 5-second timeout. First
+`updateGravity()` runs after power-on and must succeed before realtime motion
+starts. `body` does not gate startup and may be active before any dynamic
+update has succeeded.
+
+In either enabled mode, `gravity_update_enabled` defaults to `true` on each
+arm. Each arm composes the input orientation with `gravity_mount_rpy`
+(relative to `arm_base`, space-separated radians), then sends SDK RPY at most
+once per 100 ms per arm, outside the realtime loop. The first valid pose is
+sent regardless of angle; later updates require at least 0.1 degrees change
+from the last accepted orientation. Zero-stamped, future, repeated, or stale
+inputs (over 250 ms old) do not produce new updates. Disabling runtime updates
+does not undo the last accepted setting. Loss of input after activation is
+logged; it is not an automatic motion interlock.
+
+For custom descriptions, pass `dynamic_gravity_enabled=true`, the
+`gravity_mount_rpy` and `gravity_pose_source` (`external` or `body`) to the
+hardware plugin. Set `gravity_pose_topic` only for `external`.

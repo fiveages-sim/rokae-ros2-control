@@ -49,7 +49,7 @@ void LinkerHand::stop() {
     have_valid_positions_ = false;
 }
 
-bool LinkerHand::initialize(rokae::xMateErProRobot& robot) {
+bool LinkerHand::initialize(rokae::ArRobot& robot) {
     stop();
     if (joint_names_.size() != model_.jointCount()) {
         RCLCPP_ERROR(logger_, "LinkerHand %s requires %zu joints, got %zu", model_.name.c_str(), model_.jointCount(), joint_names_.size());

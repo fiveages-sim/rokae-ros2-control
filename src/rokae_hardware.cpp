@@ -4,9 +4,13 @@
 #include "rokae_ros2_control/jodell_gripper.h"
 #include "rokae_ros2_control/erg32_gripper.h"
 #include "rokae_ros2_control/linkerhand.h"
+#include "gravity_orientation.h"
+#include "cartesian_impedance.h"
 #include "shutdown_guard.h"
 #include "startup_reset.h"
 #include <pluginlib/class_list_macros.hpp>
+#include <tf2_ros/buffer.hpp>
+#include <tf2_ros/transform_listener.hpp>
 #include <sstream>
 #include <iomanip>
 #include <type_traits>
@@ -30,7 +34,77 @@ namespace rokae_ros2_control {
         constexpr int kSdkFilterTorqueFrequency = 10;
         constexpr auto kStateSnapshotMaxAge = std::chrono::milliseconds(50);
 
-        std::string normalizeControlMode(const std::string &mode) {
+        using GravityPose = geometry_msgs::msg::PoseStamped;
+        constexpr auto kGravityStartupTimeout = std::chrono::seconds(5);
+        constexpr char kBodyGravityRoot[] = "base_footprint";
+        constexpr char kBodyGravityTip[] = "arm_base";
+
+        std::optional<detail::GravityObservation> gravityObservation(
+            const geometry_msgs::msg::Quaternion& q, const builtin_interfaces::msg::Time& stamp) {
+            const auto orientation = detail::normalizedGravityPose(Eigen::Quaterniond(q.w, q.x, q.y, q.z));
+            if (!orientation || stamp.sec < 0 || stamp.nanosec >= 1000000000u ||
+                (stamp.sec == 0 && stamp.nanosec == 0)) {
+                return std::nullopt;
+            }
+            return detail::GravityObservation{*orientation,
+                static_cast<std::int64_t>(stamp.sec) * 1000000000 + stamp.nanosec,
+                std::chrono::steady_clock::now()};
+        }
+
+        // Activation can run on the normal ROS executor. Spin just this separate,
+        // non-auto-added callback group so the preflight cannot wait on itself.
+        class StartupGravityReader {
+        public:
+            StartupGravityReader(const rclcpp::Node::SharedPtr& node, const std::string& topic)
+                : node_(node), context_(node_->get_node_base_interface()->get_context()),
+                  group_(node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false)),
+                  executor_(executorOptions(context_)) {
+                rclcpp::SubscriptionOptions options;
+                options.callback_group = group_;
+                subscription_ = node_->create_subscription<GravityPose>(
+                    topic, rclcpp::QoS(1),
+                    [this](const GravityPose& pose) {
+                        const auto observation = gravityObservation(pose.pose.orientation, pose.header.stamp);
+                        if (observation) {
+                            gate_.observe(*observation, node_->now().nanoseconds());
+                        } else {
+                            gate_.reset();
+                        }
+                    }, options);
+                executor_.add_callback_group(group_, node_->get_node_base_interface());
+            }
+
+            detail::GravityObservation waitStable(const char* stage) {
+                using Clock = std::chrono::steady_clock;
+                const auto deadline = Clock::now() + kGravityStartupTimeout;
+                while (rclcpp::ok(context_) && Clock::now() < deadline) {
+                    executor_.spin_some();
+                    if (const auto sample = gate_.ready(node_->now().nanoseconds(), Clock::now())) {
+                        return *sample;
+                    }
+                    executor_.spin_once(std::chrono::milliseconds(20));
+                }
+                throw std::runtime_error(std::string("No fresh, stable arm_base pose ") + stage);
+            }
+
+        private:
+            static rclcpp::ExecutorOptions executorOptions(const rclcpp::Context::SharedPtr& context) {
+                rclcpp::ExecutorOptions options;
+                options.context = context;
+                return options;
+            }
+
+            rclcpp::Node::SharedPtr node_;
+            rclcpp::Context::SharedPtr context_;
+            rclcpp::CallbackGroup::SharedPtr group_;
+            detail::GravityStartupGate gate_;
+            rclcpp::Subscription<GravityPose>::SharedPtr subscription_;
+            rclcpp::executors::SingleThreadedExecutor executor_;
+        };
+
+        using Mode = rokae::RtControllerMode;
+
+        std::optional<Mode> parseControlMode(const std::string &mode) {
             std::string normalized = mode;
             std::transform(normalized.begin(), normalized.end(), normalized.begin(),
                            [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
@@ -39,11 +113,29 @@ namespace rokae_ros2_control {
                                [](unsigned char c) { return std::isspace(c) || c == '-'; }),
                 normalized.end());
 
-            if (normalized == "JOINTIMPEDANCE") {
-                return "JOINT_IMPEDANCE";
+            if (normalized == "POSITION") return Mode::jointPosition;
+            if (normalized == "JOINT_IMPEDANCE" || normalized == "JOINTIMPEDANCE") {
+                return Mode::jointImpedance;
             }
-            return normalized;
+            if (normalized == "CARTESIAN_IMPEDANCE" || normalized == "CARTESIANIMPEDANCE") {
+                return Mode::cartesianImpedance;
+            }
+            return std::nullopt;
         }
+
+        const char *controlModeName(Mode mode) {
+            switch (mode) {
+                case Mode::jointPosition: return "POSITION";
+                case Mode::jointImpedance: return "JOINT_IMPEDANCE";
+                case Mode::cartesianImpedance: return "CARTESIAN_IMPEDANCE";
+                default: return "UNKNOWN";
+            }
+        }
+
+        constexpr char kControlModeError[] = "ctrl_mode must be POSITION, JOINT_IMPEDANCE or CARTESIAN_IMPEDANCE";
+        constexpr char kCartesianImpedanceError[] =
+            "cartesian_impedance must have six finite positive values [X,Y,Z,Rx,Ry,Rz] "
+            "with maxima [3000,3000,3000,300,300,300]";
 
         std::vector<double> parseDoubleArrayLoose(
             const std::string &str,
@@ -444,18 +536,16 @@ namespace rokae_ros2_control {
         }
 
         // 初始化控制模式标志。启动模式只由 ctrl_mode 参数决定，默认 POSITION。
-        use_impedance_control_ = false;
-        ctrl_mode_ = "POSITION";
         std::fill(joint_impedance_.begin(), joint_impedance_.end(), 0.0);
 
-        declareControlParameters(params);
+        if (!declareControlParameters(params)) return hardware_interface::CallbackReturn::ERROR;
 
         RCLCPP_INFO(get_node()->get_logger(), "==============================================");
         RCLCPP_INFO(get_node()->get_logger(), "RokaeHardware initialized successfully");
         RCLCPP_INFO(get_node()->get_logger(), "  Arm IP: %s", arm_ip_.c_str());
         RCLCPP_INFO(get_node()->get_logger(), "  Local IP: %s", local_ip_.c_str());
         RCLCPP_INFO(get_node()->get_logger(), "  Number of joints: %d", joint_count);
-        RCLCPP_INFO(get_node()->get_logger(), "  Control mode: %s", ctrl_mode_.c_str());
+        RCLCPP_INFO(get_node()->get_logger(), "  Control mode: %s", controlModeName(ctrl_mode_));
         RCLCPP_INFO(get_node()->get_logger(), "  CPU affinity: rt=%d", rt_cpu_affinity_);
         RCLCPP_INFO(get_node()->get_logger(),
                     "  Command filter: %s (v=%.3f rad/s, a=%.3f rad/s^2, j=%.3f rad/s^3)",
@@ -468,12 +558,145 @@ namespace rokae_ros2_control {
         // Loading a sibling must not change a robot's mode or start its UDP stream.
         // A later activation error can abort controller_manager without destructors.
         startup_group_ = get_hardware_parameter("startup_group", std::string("default"));
+        if (get_hardware_parameter("dynamic_gravity_enabled", false)) {
+            const auto source = get_hardware_parameter("gravity_pose_source", std::string{"external"});
+            if (source == "external") {
+                gravity_pose_source_ = GravityPoseSource::External;
+                gravity_topic_ = get_hardware_parameter("gravity_pose_topic", std::string{});
+                if (gravity_topic_.empty()) {
+                    RCLCPP_ERROR(get_node()->get_logger(), "External dynamic gravity requires gravity_pose_topic");
+                    return hardware_interface::CallbackReturn::ERROR;
+                }
+            } else if (source == "body") {
+                gravity_pose_source_ = GravityPoseSource::BodyTf;
+            } else {
+                RCLCPP_ERROR(get_node()->get_logger(), "Unsupported gravity_pose_source: %s", source.c_str());
+                return hardware_interface::CallbackReturn::ERROR;
+            }
+
+            std::array<double, 3> mount{};
+            std::string extra;
+            std::istringstream mount_config(
+                get_hardware_parameter("gravity_mount_rpy", std::string{}));
+            if (!(mount_config >> mount[0] >> mount[1] >> mount[2]) || mount_config >> extra ||
+                !std::all_of(mount.begin(), mount.end(), [](double x) { return std::isfinite(x); })) {
+                RCLCPP_ERROR(get_node()->get_logger(), "Dynamic gravity requires gravity_mount_rpy (three radians)");
+                return hardware_interface::CallbackReturn::ERROR;
+            }
+
+            gravity_mount_ = detail::gravityQuaternion(mount);
+            get_node()->declare_parameter<bool>("gravity_update_enabled", true);
+            if (gravity_pose_source_ == GravityPoseSource::External) {
+                gravity_subscription_ = get_node()->create_subscription<GravityPose>(
+                    gravity_topic_, rclcpp::QoS(1),
+                    [this](const GravityPose& pose) { receiveGravityPose(pose); });
+                RCLCPP_INFO(get_node()->get_logger(),
+                            "External dynamic gravity: requiring stable startup pose on %s", gravity_topic_.c_str());
+            } else {
+                // Reuse the hardware node's executor; no extra TF thread or synchronous wait.
+                gravity_tf_buffer_ = std::make_unique<tf2_ros::Buffer>(get_node()->get_clock());
+                gravity_tf_listener_ = std::make_unique<tf2_ros::TransformListener>(
+                    *gravity_tf_buffer_, get_node(), false);
+                RCLCPP_INFO(get_node()->get_logger(),
+                            "Body dynamic gravity: normal startup, then follow live %s -> %s TF",
+                            kBodyGravityRoot, kBodyGravityTip);
+            }
+
+            // Poll more often than the RPC period to avoid dropping to 5 Hz due to timer jitter.
+            gravity_timer_ = get_node()->create_wall_timer(
+                std::chrono::milliseconds(20), [this] { updateMountingGravity(); });
+        }
         registerStartupGroup();
         param_callback_handle_ = get_node()->add_on_set_parameters_callback(
             std::bind(&RokaeHardware::paramCallback, this, std::placeholders::_1));
         RCLCPP_INFO(get_node()->get_logger(), "Hardware loaded; robot connection deferred until activation");
 
         return hardware_interface::CallbackReturn::SUCCESS;
+    }
+
+    void RokaeHardware::receiveGravityPose(const geometry_msgs::msg::PoseStamped& pose) {
+        const auto observation = gravityObservation(pose.pose.orientation, pose.header.stamp);
+        if (!observation) {
+            RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 2000,
+                                 "Ignoring gravity pose with invalid stamp or quaternion");
+            return;
+        }
+        std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+        if (!hardware_active_) return;
+        recordGravityObservation(observation->orientation, observation->stamp_ns, observation->received);
+    }
+
+    // Called with lifecycle_mutex_ held, by the external subscription or body TF timer.
+    void RokaeHardware::recordGravityObservation(const Eigen::Quaterniond& orientation,
+                                                  std::int64_t stamp_ns,
+                                                  std::chrono::steady_clock::time_point received) {
+        const auto now = get_node()->now();
+        if (!detail::gravityStampFresh(stamp_ns, now.nanoseconds())) return;
+        const auto stamp = rclcpp::Time(stamp_ns, now.get_clock_type());
+        if (gravity_sample_ && stamp <= gravity_sample_->stamp) return;
+        gravity_sample_ = GravitySample{orientation, stamp, received};
+    }
+
+    void RokaeHardware::pollBodyGravityTf() {
+        try {
+            const auto tf = gravity_tf_buffer_->lookupTransform(
+                kBodyGravityRoot, kBodyGravityTip, tf2::TimePointZero);
+            const auto observation = gravityObservation(tf.transform.rotation, tf.header.stamp);
+            if (observation) {
+                recordGravityObservation(observation->orientation, observation->stamp_ns, observation->received);
+            }
+        } catch (const tf2::TransformException&) {
+            // The normal freshness check handles absent or disconnected TF.
+        }
+    }
+
+    void RokaeHardware::updateMountingGravity() {
+        std::unique_lock<std::mutex> lock(lifecycle_mutex_, std::try_to_lock);
+        if (!lock || !hardware_active_ || rt_control_faulted_ || !arm_robot_) return;
+        if (!get_node()->get_parameter("gravity_update_enabled").as_bool()) {
+            gravity_applied_.reset();
+            return;
+        }
+        if (gravity_pose_source_ == GravityPoseSource::BodyTf) pollBodyGravityTf();
+        const auto now = std::chrono::steady_clock::now();
+        const auto ros_now = get_node()->now();
+        if (!gravity_sample_ || now - gravity_sample_->received > detail::kGravityPoseMaxAge ||
+            !detail::gravityStampFresh(gravity_sample_->stamp.nanoseconds(), ros_now.nanoseconds())) {
+            RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 2000,
+                                 "Gravity %s missing or stale; not sending updateGravity to %s",
+                                 gravity_pose_source_ == GravityPoseSource::BodyTf ? "TF base_footprint -> arm_base" : "pose",
+                                 arm_ip_.c_str());
+            return;
+        }
+        // Timer jitter must not cause catch-up RPCs.
+        if (now - gravity_last_send_ < std::chrono::milliseconds(100)) return;
+        constexpr double threshold = 0.0017453292519943296;  // 0.1 degree
+        const Eigen::Quaterniond target = (gravity_sample_->orientation * gravity_mount_).normalized();
+        if (gravity_applied_ && gravity_applied_->angularDistance(target) < threshold) return;
+        sendMountingGravity(target);
+    }
+
+    // Called with lifecycle_mutex_ held. The target is the arm base, not arm_base.
+    bool RokaeHardware::sendMountingGravity(const Eigen::Quaterniond& target) {
+        const auto rpy = detail::gravityRpy(target);
+        gravity_last_send_ = std::chrono::steady_clock::now();
+        std::error_code ec;
+        arm_robot_->updateGravity({rpy[0], rpy[1], rpy[2]}, ec);
+        if (ec) {
+            RCLCPP_ERROR_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 2000,
+                                  "updateGravity failed for %s: %d (%s)",
+                                  arm_ip_.c_str(), ec.value(), ec.message().c_str());
+            return false;
+        }
+        if (!gravity_applied_) {
+            RCLCPP_INFO(get_node()->get_logger(), "updateGravity accepted for %s: [%.6f, %.6f, %.6f] rad",
+                        arm_ip_.c_str(), rpy[0], rpy[1], rpy[2]);
+        } else {
+            RCLCPP_DEBUG(get_node()->get_logger(), "updateGravity accepted for %s: [%.6f, %.6f, %.6f] rad",
+                         arm_ip_.c_str(), rpy[0], rpy[1], rpy[2]);
+        }
+        gravity_applied_ = target;
+        return true;
     }
 
     void RokaeHardware::configureLoad(
@@ -533,7 +756,7 @@ namespace rokae_ros2_control {
                     load_.inertia[0], load_.inertia[1], load_.inertia[2]);
     }
 
-    void RokaeHardware::declareControlParameters(
+    bool RokaeHardware::declareControlParameters(
         const hardware_interface::HardwareComponentInterfaceParams &params) {
         const auto default_joint_impedance = [this]() {
             std::vector<double> values(arm_joint_count_, 0.0);
@@ -591,22 +814,48 @@ namespace rokae_ros2_control {
             joint_impedance_[i] = joint_impedance_param[i];
         }
 
-        std::string ctrl_mode = ctrl_mode_;
-        if (auto it = params.hardware_info.hardware_parameters.find("ctrl_mode");
+        const auto &cartesian_max = detail::kCartesianImpedanceMax;
+        std::vector<double> cartesian_impedance_param(cartesian_max.begin(), cartesian_max.end());
+        if (auto it = params.hardware_info.hardware_parameters.find("cartesian_impedance");
             it != params.hardware_info.hardware_parameters.end()) {
-            ctrl_mode = normalizeControlMode(it->second);
+            const auto parsed = detail::parseCartesianImpedance(it->second);
+            if (!parsed) {
+                RCLCPP_ERROR(get_node()->get_logger(), "%s", kCartesianImpedanceError);
+                return false;
+            }
+            cartesian_impedance_param.assign(parsed->begin(), parsed->end());
         }
+
+        if (!get_node()->has_parameter("cartesian_impedance")) {
+            get_node()->declare_parameter<std::vector<double>>("cartesian_impedance", cartesian_impedance_param);
+        }
+        const auto cartesian_param = get_node()->get_parameter("cartesian_impedance");
+        if (cartesian_param.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE_ARRAY ||
+            !detail::validCartesianImpedance(cartesian_param.as_double_array())) {
+            RCLCPP_ERROR(get_node()->get_logger(), "%s", kCartesianImpedanceError);
+            return false;
+        }
+        const auto &values = cartesian_param.as_double_array();
+        std::copy(values.begin(), values.end(), cartesian_impedance_.begin());
 
         if (!get_node()->has_parameter("ctrl_mode")) {
-            get_node()->declare_parameter<std::string>("ctrl_mode", ctrl_mode);
-        } else if (get_node()->get_parameter("ctrl_mode").get_type() ==
-                   rclcpp::ParameterType::PARAMETER_STRING) {
-            ctrl_mode = normalizeControlMode(get_node()->get_parameter("ctrl_mode").as_string());
+            const auto it = params.hardware_info.hardware_parameters.find("ctrl_mode");
+            const auto initial_mode = it == params.hardware_info.hardware_parameters.end()
+                ? std::optional<Mode>(Mode::jointPosition) : parseControlMode(it->second);
+            if (!initial_mode) {
+                RCLCPP_ERROR(get_node()->get_logger(), "%s (got '%s')", kControlModeError, it->second.c_str());
+                return false;
+            }
+            get_node()->declare_parameter<std::string>("ctrl_mode", controlModeName(*initial_mode));
         }
-
-        if (!applyControlMode(ctrl_mode)) {
-            applyControlMode("POSITION");
+        const auto mode_param = get_node()->get_parameter("ctrl_mode");
+        const auto mode = mode_param.get_type() == rclcpp::ParameterType::PARAMETER_STRING
+            ? parseControlMode(mode_param.as_string()) : std::nullopt;
+        if (!mode) {
+            RCLCPP_ERROR(get_node()->get_logger(), "%s", kControlModeError);
+            return false;
         }
+        ctrl_mode_ = *mode;
 
         const auto read_hw_double = [&params](const std::string &name, double fallback) {
             const auto it = params.hardware_info.hardware_parameters.find(name);
@@ -634,7 +883,8 @@ namespace rokae_ros2_control {
 
         RCLCPP_INFO(get_node()->get_logger(),
                     "Dynamic control parameters ready: ctrl_mode=%s, joint_impedance size=%zu",
-                    ctrl_mode_.c_str(), joint_impedance_param.size());
+                    controlModeName(ctrl_mode_), joint_impedance_param.size());
+        return true;
     }
 
     rcl_interfaces::msg::SetParametersResult RokaeHardware::paramCallback(
@@ -648,11 +898,12 @@ namespace rokae_ros2_control {
             return result;
         }
 
-        bool ctrl_mode_changed = false;
         bool joint_impedance_changed = false;
+        bool cartesian_impedance_changed = false;
         bool tool_dynamics_changed = false;
-        std::string next_ctrl_mode = ctrl_mode_;
+        Mode next_ctrl_mode = ctrl_mode_;
         std::vector<double> next_joint_impedance;
+        std::vector<double> next_cartesian_impedance;
         const auto read_tool_param = [this](const std::string &name, double fallback) {
             if (!get_node()->has_parameter(name)) {
                 return fallback;
@@ -677,16 +928,15 @@ namespace rokae_ros2_control {
                     return result;
                 }
 
-                next_ctrl_mode = normalizeControlMode(param.as_string());
-                if (next_ctrl_mode != "POSITION" && next_ctrl_mode != "JOINT_IMPEDANCE") {
+                const auto mode = parseControlMode(param.as_string());
+                if (!mode) {
                     result.successful = false;
-                    result.reason = "ctrl_mode must be POSITION or JOINT_IMPEDANCE";
+                    result.reason = kControlModeError;
                     return result;
                 }
-
-                ctrl_mode_changed = next_ctrl_mode != ctrl_mode_;
+                next_ctrl_mode = *mode;
             } else if (param.get_name() == "joint_impedance") {
-                if (use_impedance_control_) {
+                if (ctrl_mode_ == Mode::jointImpedance) {
                     result.successful = false;
                     result.reason = "joint_impedance cannot be changed in JOINT_IMPEDANCE mode; "
                                     "switch to POSITION first";
@@ -713,6 +963,26 @@ namespace rokae_ros2_control {
                 }
 
                 joint_impedance_changed = true;
+            } else if (param.get_name() == "cartesian_impedance") {
+                if (ctrl_mode_ != Mode::jointPosition) {
+                    result.successful = false;
+                    result.reason = "cartesian_impedance can only be changed in POSITION mode";
+                    return result;
+                }
+                if (param.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE_ARRAY) {
+                    result.successful = false;
+                    result.reason = "cartesian_impedance must be a double array";
+                    return result;
+                }
+
+                next_cartesian_impedance = param.as_double_array();
+                if (!detail::validCartesianImpedance(next_cartesian_impedance)) {
+                    result.successful = false;
+                    result.reason = kCartesianImpedanceError;
+                    return result;
+                }
+
+                cartesian_impedance_changed = true;
             } else if (param.get_name() == "tool_torque" || param.get_name() == "tool_velocity") {
                 if (param.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE &&
                     param.get_type() != rclcpp::ParameterType::PARAMETER_INTEGER) {
@@ -740,8 +1010,14 @@ namespace rokae_ros2_control {
             }
         }
 
+        const bool ctrl_mode_changed = next_ctrl_mode != ctrl_mode_;
+        if (cartesian_impedance_changed && ctrl_mode_changed) {
+            result.successful = false;
+            result.reason = "change cartesian_impedance and ctrl_mode in separate requests";
+            return result;
+        }
         std::unique_lock<std::mutex> control_mode_lock(control_mode_mutex_, std::defer_lock);
-        if (ctrl_mode_changed || joint_impedance_changed) control_mode_lock.lock();
+        if (ctrl_mode_changed || joint_impedance_changed || cartesian_impedance_changed) control_mode_lock.lock();
         const bool restart_rt_move = rt_control_running_ && ctrl_mode_changed;
         if (restart_rt_move) {
             rt_move_restart_requested_ = true;
@@ -776,11 +1052,13 @@ namespace rokae_ros2_control {
             }
             RCLCPP_INFO(get_node()->get_logger(), "joint_impedance parameter updated");
         }
-
-        if (ctrl_mode_changed && !applyControlMode(next_ctrl_mode)) {
-            result.successful = false;
-            result.reason = "failed to apply ctrl_mode";
-            return result;
+        if (cartesian_impedance_changed) {
+            std::copy(next_cartesian_impedance.begin(), next_cartesian_impedance.end(), cartesian_impedance_.begin());
+            RCLCPP_INFO(get_node()->get_logger(), "cartesian_impedance parameter updated");
+        }
+        if (ctrl_mode_changed) {
+            ctrl_mode_ = next_ctrl_mode;
+            RCLCPP_INFO(get_node()->get_logger(), "Rokae ctrl_mode set to: %s", controlModeName(ctrl_mode_));
         }
 
         if (tool_dynamics_changed && gripper_) {
@@ -793,21 +1071,6 @@ namespace rokae_ros2_control {
         }
 
         return result;
-    }
-
-    bool RokaeHardware::applyControlMode(const std::string &ctrl_mode) {
-        const std::string normalized = normalizeControlMode(ctrl_mode);
-        if (normalized != "POSITION" && normalized != "JOINT_IMPEDANCE") {
-            RCLCPP_WARN(get_node()->get_logger(), "Invalid ctrl_mode value: %s", ctrl_mode.c_str());
-            return false;
-        }
-
-        ctrl_mode_ = normalized;
-        use_impedance_control_ = (ctrl_mode_ == "JOINT_IMPEDANCE");
-
-        RCLCPP_INFO(get_node()->get_logger(), "Rokae ctrl_mode set to: %s", ctrl_mode_.c_str());
-
-        return true;
     }
 
     bool RokaeHardware::syncPositionCommandsToCurrentState(bool stopped_move) {
@@ -938,7 +1201,16 @@ namespace rokae_ros2_control {
         RCLCPP_INFO(get_node()->get_logger(), "Activating RokaeHardware...");
 
         try {
+            std::unique_ptr<StartupGravityReader> startup_gravity;
+            if (gravity_pose_source_ == GravityPoseSource::External) {
+                RCLCPP_INFO(get_node()->get_logger(), "Waiting for stable startup pose on %s",
+                            gravity_topic_.c_str());
+                startup_gravity = std::make_unique<StartupGravityReader>(get_node(), gravity_topic_);
+                startup_gravity->waitStable("before opening the SDK session");
+            }
+
             initializeXCoreSDK();
+            if (startup_gravity) startup_gravity->waitStable("before power-on");
             std::error_code ec;
 
             // 上电
@@ -993,6 +1265,16 @@ namespace rokae_ros2_control {
             }
 
             if (rt_control_faulted_) throw std::runtime_error("Realtime state failed during activation");
+            if (startup_gravity) {
+                const auto pose = startup_gravity->waitStable("before starting realtime control");
+                std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+                const Eigen::Quaterniond target = (pose.orientation * gravity_mount_).normalized();
+                if (!sendMountingGravity(target)) {
+                    throw std::runtime_error("Controller rejected initial updateGravity");
+                }
+                gravity_sample_ = GravitySample{pose.orientation,
+                    rclcpp::Time(pose.stamp_ns, get_node()->get_clock()->get_clock_type()), pose.received};
+            }
             hardware_active_ = true;
             RCLCPP_INFO(get_node()->get_logger(), "✅ RokaeHardware activated and ready!");
         } catch (const std::exception &e) {
@@ -1193,7 +1475,7 @@ namespace rokae_ros2_control {
             RCLCPP_INFO(get_node()->get_logger(), "Runtime process watchdog armed before power-on for arm %s",
                         arm_ip_.c_str());
             // 初始化机器人
-            arm_robot_ = std::make_unique<rokae::xMateErProRobot>();
+            arm_robot_ = std::make_unique<rokae::ArRobot>();
             arm_robot_->connectToRobot(arm_ip_, local_ip_);
 
             RCLCPP_INFO(get_node()->get_logger(), "Connected to robot at %s", arm_ip_.c_str());
@@ -1407,6 +1689,11 @@ namespace rokae_ros2_control {
         std::vector<std::unique_lock<std::mutex>> parameter_locks;
         parameter_locks.reserve(members.size());
         for (auto* member : members) parameter_locks.emplace_back(member->lifecycle_mutex_);
+        for (auto* member : members) {
+            member->gravity_sample_.reset();
+            member->gravity_applied_.reset();
+            member->gravity_last_send_ = {};
+        }
 
         bool success = true;
         const auto cleanup = [&success](RokaeHardware* member, const char* label, const auto& action) {
@@ -1520,7 +1807,7 @@ namespace rokae_ros2_control {
             bool send_anchor = false;
             // startLoop(true) runs one move to completion before target and
             // filters can be reseeded for the next move.
-            const std::function callback = [this, &target, &send_anchor] {
+            const std::function<rokae::JointPosition()> callback = [this, &target, &send_anchor] {
                 // The SDK already updated this frame before entering the callback.
                 // Publish a complete frame without waiting for the ROS reader.
                 StateSnapshot snapshot;
@@ -1539,17 +1826,20 @@ namespace rokae_ros2_control {
                 return command;
             };
 
-            rt_controller_->setControlLoop(callback, 50, true);
-
             while (rt_control_running_) {
                 {
                     std::lock_guard<std::mutex> lock(control_mode_mutex_);
                     rt_move_restart_requested_ = false;
                     if (reseedPositionCommand(target)) send_anchor = true;
 
-                    const auto start_move_for_current_mode = [this]() {
-                        // 根据配置选择控制模式
-                        if (use_impedance_control_) {
+                    const auto start_move_for_current_mode = [this, &callback]() {
+                        if (ctrl_mode_ == Mode::cartesianImpedance) {
+                            detail::startCartesianImpedance(*rt_controller_, cartesian_impedance_, callback);
+                            RCLCPP_INFO(get_node()->get_logger(), "Started Cartesian impedance with joint position commands");
+                            return;
+                        }
+                        rt_controller_->setControlLoop(callback, 50, true);
+                        if (ctrl_mode_ == Mode::jointImpedance) {
                             // 阻抗控制模式：先设置阻抗参数，再启动阻抗控制
                             std::error_code ec;
                             rt_controller_->setJointImpedance(joint_impedance_, ec);

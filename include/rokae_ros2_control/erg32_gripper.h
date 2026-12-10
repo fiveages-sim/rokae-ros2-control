@@ -25,7 +25,7 @@ public:
     };
     Erg32Gripper(rclcpp::Logger logger, std::vector<std::string> joints, Config config);
     ~Erg32Gripper() override;
-    bool initialize(rokae::xMateErProRobot& robot) override;
+    bool initialize(rokae::ArRobot& robot) override;
     void stop() override;
     bool communicationStopped() const override { return !worker_.joinable() && !transfer_; }
     bool readStatusPeriodic() override;

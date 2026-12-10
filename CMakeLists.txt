@@ -14,12 +14,14 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # find dependencies
 find_package(ament_cmake REQUIRED)
 find_package(hardware_interface REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(tf2_ros REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_lifecycle REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(EIGEN3 REQUIRED eigen3)
-pkg_check_modules(OROCOS_KDL REQUIRED orocos-kdl)
+find_package(ZLIB REQUIRED)
 
 # Create library
 add_library(${PROJECT_NAME} SHARED
@@ -37,7 +39,6 @@ target_include_directories(${PROJECT_NAME} PUBLIC
         PRIVATE src
         PRIVATE external/librokae/include
         PRIVATE ${EIGEN3_INCLUDE_DIRS}
-        PRIVATE ${OROCOS_KDL_INCLUDE_DIRS}
 )
 
 # Detect architecture and set library path
@@ -47,27 +48,34 @@ else()
     set(ROKAE_LIB_DIR "x86_64")
 endif()
 
-# Link librokae libraries (v0.7.1.ar_9)
-target_link_libraries(${PROJECT_NAME} PUBLIC
-        ${hardware_interface_TARGETS}
-        ${rclcpp_TARGETS}
-        ${rclcpp_lifecycle_TARGETS}
-        ${pluginlib_TARGETS}
-        ${CMAKE_CURRENT_SOURCE_DIR}/external/librokae/lib/Linux/${ROKAE_LIB_DIR}/libxCoreSDK.a
-        ${CMAKE_CURRENT_SOURCE_DIR}/external/librokae/lib/Linux/${ROKAE_LIB_DIR}/libxMateModel.a
-        ${EIGEN3_LIBRARIES}
-        ${OROCOS_KDL_LIBRARIES}
+# xCore SDK 0.7.1.ar_14: static Linux dependencies, shared by the plugin and guard.
+set(ROKAE_SDK_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/librokae/lib/Linux/${ROKAE_LIB_DIR}")
+set(ROKAE_SDK_LINK_LIBRARIES
+        "${ROKAE_SDK_LIB_DIR}/libxCoreSDK.a"
+        -Wl,--start-group
+        "${ROKAE_SDK_LIB_DIR}/libplaco_all.a"
+        "${ROKAE_SDK_LIB_DIR}/libxMateModel.a"
+        "${ROKAE_SDK_LIB_DIR}/liborocos-kdl.a"
+        "${ROKAE_SDK_LIB_DIR}/libg3log.a"
+        -Wl,--end-group
         pthread
         rt
         ${CMAKE_DL_LIBS}
+        ZLIB::ZLIB
+)
+target_link_libraries(${PROJECT_NAME} PUBLIC
+        ${hardware_interface_TARGETS}
+        ${geometry_msgs_TARGETS}
+        ${tf2_ros_TARGETS}
+        ${rclcpp_TARGETS}
+        ${rclcpp_lifecycle_TARGETS}
+        ${pluginlib_TARGETS}
+        PRIVATE ${ROKAE_SDK_LINK_LIBRARIES}
 )
 
 add_executable(rokae_shutdown_guard src/shutdown_guard_main.cpp)
 target_include_directories(rokae_shutdown_guard PRIVATE external/librokae/include ${EIGEN3_INCLUDE_DIRS})
-target_link_libraries(rokae_shutdown_guard PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/external/librokae/lib/Linux/${ROKAE_LIB_DIR}/libxCoreSDK.a
-        ${CMAKE_CURRENT_SOURCE_DIR}/external/librokae/lib/Linux/${ROKAE_LIB_DIR}/libxMateModel.a
-        pthread rt)
+target_link_libraries(rokae_shutdown_guard PRIVATE ${ROKAE_SDK_LINK_LIBRARIES})
 install(TARGETS rokae_shutdown_guard RUNTIME DESTINATION lib/${PROJECT_NAME})
 add_dependencies(${PROJECT_NAME} rokae_shutdown_guard)
 
@@ -88,6 +96,8 @@ install(
 
 if (BUILD_TESTING)
     find_package(ament_cmake_gtest REQUIRED)
+    ament_add_gtest(gravity_orientation_test test/gravity_orientation_test.cpp)
+    target_include_directories(gravity_orientation_test PRIVATE src ${EIGEN3_INCLUDE_DIRS})
     ament_add_gtest(erg32_test test/erg32_test.cpp)
     target_include_directories(erg32_test PRIVATE external/librokae/include ${EIGEN3_INCLUDE_DIRS})
     target_link_libraries(erg32_test ${PROJECT_NAME})
@@ -115,7 +125,7 @@ if (BUILD_TESTING)
     ament_lint_auto_find_test_dependencies()
 endif ()
 
-ament_export_dependencies(hardware_interface rclcpp rclcpp_lifecycle pluginlib)
+ament_export_dependencies(hardware_interface geometry_msgs tf2_ros rclcpp rclcpp_lifecycle pluginlib)
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
 
 ament_package()

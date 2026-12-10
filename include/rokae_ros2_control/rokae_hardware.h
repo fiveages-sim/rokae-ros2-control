@@ -1,5 +1,6 @@
 #pragma once
 
+#include <geometry_msgs/msg/pose_stamped.hpp>
 #include <hardware_interface/system_interface.hpp>
 #include <hardware_interface/types/hardware_interface_return_values.hpp>
 #include <rcl_interfaces/msg/set_parameters_result.hpp>
@@ -20,6 +21,12 @@
 #include <thread>
 #include <atomic>
 #include <mutex>
+#include <optional>
+
+namespace tf2_ros {
+    class Buffer;
+    class TransformListener;
+}
 
 namespace rokae_ros2_control {
     namespace detail { class ShutdownGuard; }
@@ -161,15 +168,15 @@ namespace rokae_ros2_control {
         std::string arm_ip_; // 机械臂IP地址
         std::string local_ip_; // 本地IP地址
         size_t arm_joint_count_; // 机械臂关节数量（排除夹爪）
-        std::string ctrl_mode_; // "POSITION" or "JOINT_IMPEDANCE"
-        bool use_impedance_control_; // 是否使用阻抗控制模式
+        rokae::RtControllerMode ctrl_mode_{rokae::RtControllerMode::jointPosition};
         int rt_cpu_affinity_{-1}; // 实时控制线程 CPU 绑定（-1 表示不绑定）
         std::array<double, 7> joint_impedance_; // 关节阻抗系数（Nm/rad）
+        std::array<double, 6> cartesian_impedance_{}; // XYZ: N/m; RxRyRz: Nm/rad
         rokae::Load load_; // 机器人法兰端负载参数
         std::string load_profile_; // 负载参数来源，用于启动日志
 
         // xCoreSDK相关
-        std::unique_ptr<rokae::xMateErProRobot> arm_robot_;
+        std::unique_ptr<rokae::ArRobot> arm_robot_;
         std::shared_ptr<rokae::RtMotionControlCobot<7> > rt_controller_;
         // Armed before creating/powering the owned SDK session; shutdown hands
         // supervision to the bounded group guard before disarming this monitor.
@@ -189,6 +196,31 @@ namespace rokae_ros2_control {
         // Drain parameter callbacks before stopping or releasing their SDK session.
         std::mutex lifecycle_mutex_;
         std::mutex control_mode_mutex_;
+
+        // The node's non-RT callbacks serialize SDK access with shutdown/paramCallback.
+        struct GravitySample {
+            Eigen::Quaterniond orientation;
+            rclcpp::Time stamp;
+            std::chrono::steady_clock::time_point received;
+        };
+        enum class GravityPoseSource { Off, External, BodyTf };
+        GravityPoseSource gravity_pose_source_{GravityPoseSource::Off};
+        std::string gravity_topic_;  // External mode only.
+        Eigen::Quaterniond gravity_mount_{Eigen::Quaterniond::Identity()};
+        std::optional<GravitySample> gravity_sample_;
+        std::optional<Eigen::Quaterniond> gravity_applied_;
+        std::chrono::steady_clock::time_point gravity_last_send_{};
+        rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr gravity_subscription_;
+        std::unique_ptr<tf2_ros::Buffer> gravity_tf_buffer_;
+        std::unique_ptr<tf2_ros::TransformListener> gravity_tf_listener_;
+        rclcpp::TimerBase::SharedPtr gravity_timer_;
+        void receiveGravityPose(const geometry_msgs::msg::PoseStamped& pose);
+        void pollBodyGravityTf();
+        void recordGravityObservation(const Eigen::Quaterniond& orientation, std::int64_t stamp_ns,
+                                      std::chrono::steady_clock::time_point received);
+        void updateMountingGravity();
+        bool sendMountingGravity(const Eigen::Quaterniond& target);
+
 
         // 状态接收相关
         std::atomic<bool> state_receive_started_{false};
@@ -237,13 +269,11 @@ namespace rokae_ros2_control {
         // Stop the complete startup group in phases before releasing any SDK.
         bool shutdownRobot(bool fault_group = false);
 
-        void declareControlParameters(
+        bool declareControlParameters(
             const hardware_interface::HardwareComponentInterfaceParams &params);
 
         rcl_interfaces::msg::SetParametersResult paramCallback(
             const std::vector<rclcpp::Parameter> &params);
-
-        bool applyControlMode(const std::string &ctrl_mode);
 
         bool syncPositionCommandsToCurrentState(bool stopped_move);
 
