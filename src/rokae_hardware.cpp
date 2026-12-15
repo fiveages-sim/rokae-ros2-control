@@ -1063,7 +1063,11 @@ namespace rokae_ros2_control {
 
         if (tool_dynamics_changed && gripper_) {
             gripper_->setToolDynamics(next_tool_torque, next_tool_velocity);
-            if (dynamic_cast<Erg32Gripper*>(gripper_.get()) == nullptr) gripper_->writeCommandPeriodic();
+            // Only the control thread should sample the RG75 position command.
+            if (!dynamic_cast<Erg32Gripper*>(gripper_.get()) &&
+                !dynamic_cast<JodellGripper*>(gripper_.get())) {
+                gripper_->writeCommandPeriodic();
+            }
         }
 
         if (control_mode_lock.owns_lock()) {

@@ -1049,8 +1049,20 @@ TEST(ChangingtekLifecycle, StopJoinsWorkerAndClearsPendingCommands) {
 // must wait for it before the hardware owner is allowed to release the SDK.
 class Rs485LifecycleTestPeer {
 public:
+    using Command = JodellGripper::Command;
+    static bool take(JodellGripper& tool, Command& cmd) {
+        std::lock_guard lock(tool.queue_mutex_);
+        return tool.takeCommandLocked(cmd);
+    }
+    static void finish(JodellGripper& tool, bool ok) {
+        tool.finishCommand(ok);
+    }
+    static double last(JodellGripper& tool) {
+        std::lock_guard lock(tool.queue_mutex_);
+        return tool.last_command_.position_m;
+    }
     static void start(JodellGripper& tool, std::function<void()> transaction) {
-        tool.command_queue_.push({123, 100, 100});
+        tool.pending_command_ = Command{123, 100, 100, 0.02};
         tool.initialized_ = true;
         tool.thread_running_ = true;
         tool.background_status_valid_ = true;
@@ -1067,7 +1079,8 @@ public:
     static bool worker(const LinkerHand& tool) { return tool.communication_thread_.joinable(); }
     static bool cleared(const JodellGripper& tool) {
         return !tool.thread_running_ && tool.robot_ptr_ == nullptr &&
-               tool.command_queue_.empty() && !tool.background_status_valid_;
+               !tool.pending_command_ && !tool.in_flight_ && !tool.failed_command_ &&
+               !tool.background_status_valid_;
     }
     static bool cleared(const LinkerHand& tool) {
         return !tool.running_ && tool.robot_ == nullptr &&
@@ -1110,6 +1123,99 @@ void expectStopWaitsForTransaction(Tool& tool) {
     EXPECT_TRUE(tool.communicationStopped());
     interface.stop();
     EXPECT_TRUE(Rs485LifecycleTestPeer::cleared(tool));
+}
+
+TEST(Rs485Lifecycle, JodellOnlyAcknowledgedWritesAdvanceBaseline) {
+    using Peer = Rs485LifecycleTestPeer;
+    JodellGripper tool(rclcpp::get_logger("test"), std::make_shared<rclcpp::Clock>(), "gripper_joint");
+    Peer::start(tool, [] {});
+    Peer::Command cmd{};
+    *tool.getPositionCommandPtr() = 0.019186;
+    ASSERT_TRUE(tool.writeCommandPeriodic());
+    EXPECT_FALSE(tool.writeCommandPeriodic());
+    ASSERT_TRUE(Peer::take(tool, cmd));
+    for (int slots : {1, 2, 4, 8, 8}) {
+        EXPECT_FALSE(tool.writeCommandPeriodic());
+        Peer::finish(tool, false);
+        EXPECT_DOUBLE_EQ(Peer::last(tool), 0.0);
+        ASSERT_TRUE(tool.writeCommandPeriodic());
+        for (int i = 0; i < slots; ++i) EXPECT_FALSE(Peer::take(tool, cmd));
+        ASSERT_TRUE(Peer::take(tool, cmd));
+        EXPECT_EQ(cmd.pos_set, 128);
+    }
+    Peer::finish(tool, true);
+    EXPECT_DOUBLE_EQ(Peer::last(tool), 0.019186);
+    EXPECT_FALSE(tool.writeCommandPeriodic());
+    EXPECT_FALSE(Peer::take(tool, cmd));
+}
+
+TEST(Rs485Lifecycle, JodellCancelsUnsentTargetWhenReturningToActivePosition) {
+    using Peer = Rs485LifecycleTestPeer;
+    JodellGripper tool(rclcpp::get_logger("test"), std::make_shared<rclcpp::Clock>(), "gripper_joint");
+    Peer::start(tool, [] {});
+    Peer::Command cmd{};
+    EXPECT_FALSE(tool.writeCommandPeriodic());
+    EXPECT_FALSE(Peer::take(tool, cmd));
+    *tool.getPositionCommandPtr() = 0.01;
+    ASSERT_TRUE(tool.writeCommandPeriodic());
+    ASSERT_TRUE(Peer::take(tool, cmd));
+    *tool.getPositionCommandPtr() = 0.03;
+    ASSERT_TRUE(tool.writeCommandPeriodic());
+    *tool.getPositionCommandPtr() = 0.01;
+    EXPECT_FALSE(tool.writeCommandPeriodic());
+    Peer::finish(tool, true);
+    EXPECT_FALSE(Peer::take(tool, cmd));
+}
+
+TEST(Rs485Lifecycle, JodellReturnToOriginalTargetDuringWrite) {
+    using Peer = Rs485LifecycleTestPeer;
+    for (bool acknowledged : {false, true}) {
+        JodellGripper tool(rclcpp::get_logger("test"), std::make_shared<rclcpp::Clock>(), "gripper_joint");
+        Peer::start(tool, [] {});
+        Peer::Command cmd{};
+        *tool.getPositionCommandPtr() = 0.038372;
+        ASSERT_TRUE(tool.writeCommandPeriodic());
+        ASSERT_TRUE(Peer::take(tool, cmd));
+        *tool.getPositionCommandPtr() = 0.0;
+        ASSERT_TRUE(tool.writeCommandPeriodic());
+        Peer::finish(tool, acknowledged);
+        EXPECT_DOUBLE_EQ(Peer::last(tool), acknowledged ? 0.038372 : 0.0);
+        EXPECT_FALSE(tool.writeCommandPeriodic());
+        ASSERT_TRUE(Peer::take(tool, cmd));
+        EXPECT_EQ(cmd.pos_set, 255);
+        Peer::finish(tool, true);
+        EXPECT_FALSE(tool.writeCommandPeriodic());
+    }
+}
+
+TEST(Rs485Lifecycle, JodellNewTargetSupersedesRetryAndDynamicsAreAcknowledged) {
+    using Peer = Rs485LifecycleTestPeer;
+    JodellGripper tool(rclcpp::get_logger("test"), std::make_shared<rclcpp::Clock>(), "gripper_joint");
+    Peer::start(tool, [] {});
+    Peer::Command cmd{};
+    ASSERT_TRUE(Peer::take(tool, cmd));
+    Peer::finish(tool, false);
+    *tool.getPositionCommandPtr() = 0.02;
+    tool.setToolDynamics(100.0 / 255, 100.0 / 255);
+    ASSERT_TRUE(tool.writeCommandPeriodic());
+    *tool.getPositionCommandPtr() = 0.038372;
+    ASSERT_TRUE(tool.writeCommandPeriodic());
+    ASSERT_TRUE(Peer::take(tool, cmd));
+    EXPECT_EQ(cmd.pos_set, 0);
+    Peer::finish(tool, true);
+    tool.setToolDynamics(0.5, 1.0);
+    ASSERT_TRUE(tool.writeCommandPeriodic());
+    ASSERT_TRUE(Peer::take(tool, cmd));
+    EXPECT_EQ(cmd.trq_set, 127);
+    EXPECT_EQ(cmd.vel_set, 255);
+    Peer::finish(tool, false);
+    ASSERT_TRUE(tool.writeCommandPeriodic());
+    EXPECT_FALSE(Peer::take(tool, cmd));
+    ASSERT_TRUE(Peer::take(tool, cmd));
+    Peer::finish(tool, true);
+    EXPECT_FALSE(tool.writeCommandPeriodic());
+    tool.stop();
+    EXPECT_TRUE(Peer::cleared(tool));
 }
 
 TEST(Rs485Lifecycle, JodellStopWaitsForTransactionAndDiscardsPendingWork) {

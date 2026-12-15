@@ -39,19 +39,15 @@ JodellGripper::JodellGripper(
           std::clamp(normalized_torque, 0.0, 1.0) * 255.0))
     , command_velocity_(static_cast<int>(
           std::clamp(normalized_velocity, 0.0, 1.0) * 255.0))
+    , last_command_{255, command_torque_, command_velocity_, 0.0}
 {}
 
 void JodellGripper::setToolDynamics(double normalized_torque, double normalized_velocity) {
     const int next_torque = static_cast<int>(std::clamp(normalized_torque, 0.0, 1.0) * 255.0);
     const int next_velocity = static_cast<int>(std::clamp(normalized_velocity, 0.0, 1.0) * 255.0);
-    std::lock_guard<std::mutex> lock(dynamics_mutex_);
-    if (next_torque == command_torque_ && next_velocity == command_velocity_) {
-        return;
-    }
-
+    std::lock_guard lock(queue_mutex_);
     command_torque_ = next_torque;
     command_velocity_ = next_velocity;
-    dynamics_dirty_ = true;
 }
 
 JodellGripper::~JodellGripper() { stop(); }
@@ -74,7 +70,10 @@ void JodellGripper::stop() {
     robot_ptr_ = nullptr;
     {
         std::lock_guard lock(queue_mutex_);
-        while (!command_queue_.empty()) command_queue_.pop();
+        pending_command_.reset();
+        in_flight_.reset();
+        failed_command_.reset();
+        retry_delay_slots_ = reads_remaining_ = 0;
     }
     {
         std::lock_guard lock(status_mutex_);
@@ -157,11 +156,16 @@ bool JodellGripper::initialize(rokae::ArRobot& robot) {
     if (gripGetStatus(robot, robot_stats)) {
         updateStatusFromRegisters(robot_stats);
         copyStatusSnapshot();
-        position_command_ = physical_position_;
-        last_command_ = physical_position_;
     } else {
         RCLCPP_WARN(logger_,
-                    "Unable to read Jodell position after initialization; preserving default state");
+                    "Unable to read Jodell position after initialization; keeping previous state");
+    }
+    // Never replay a failed target from a previous activation, even if FC04 failed.
+    position_command_ = physical_position_;
+    {
+        std::lock_guard lock(queue_mutex_);
+        const int pos = static_cast<int>(std::lround((1.0 - position_) * 255));
+        last_command_ = {pos, command_torque_, command_velocity_, physical_position_};
     }
 
     // 防止后台线程在最终状态读取后立即发起下一笔事务。
@@ -190,58 +194,25 @@ bool JodellGripper::readStatusPeriodic() {
 }
 
 bool JodellGripper::writeCommandPeriodic() {
-    if (!initialized_) {
-        return false;
-    }
-
-    // 只在位置变化超过阈值时发送命令（避免频繁发送）
-    // 阈值使用物理位置（米），约0.0004米（约1%的最大张开距离）
-    const double threshold = MAX_OPENING_DISTANCE * 0.01;
-    int trq_set = 0;
-    int vel_set = 0;
-    bool dynamics_dirty = false;
+    if (!initialized_ || !std::isfinite(position_command_)) return false;
+    const double position = std::clamp(position_command_, 0.0, MAX_OPENING_DISTANCE);
+    const int pos_set = 255 - static_cast<int>(position / MAX_OPENING_DISTANCE * 255);
     {
-        std::lock_guard<std::mutex> lock(dynamics_mutex_);
-        trq_set = command_torque_;
-        vel_set = command_velocity_;
-        dynamics_dirty = dynamics_dirty_;
-    }
-
-    if (std::abs(position_command_ - last_command_) > threshold || dynamics_dirty) {
-        // 将物理位置（米）转换为归一化值（0.0-1.0）
-        double normalized_command = position_command_ / MAX_OPENING_DISTANCE;
-        // 限制在有效范围内
-        normalized_command = std::max(0.0, std::min(1.0, normalized_command));
-        
-        RCLCPP_DEBUG(logger_, 
-                   "Gripper position command changed: %.6f m -> %.6f m (current: %.6f m, normalized: %.3f)", 
-                   last_command_, position_command_, physical_position_, normalized_command);
-        
-        int pos_set = 255 - static_cast<int>(normalized_command * 255);
-        // 将命令加入队列，由后台线程处理（非阻塞）
-        {
-            std::lock_guard<std::mutex> lock(queue_mutex_);
-            // 清空旧命令，只保留最新的命令（避免队列堆积）
-            while (!command_queue_.empty()) {
-                command_queue_.pop();
-            }
-            command_queue_.push({pos_set, trq_set, vel_set});
+        std::lock_guard lock(queue_mutex_);
+        if (!initialized_) return false;
+        const Command target{pos_set, command_torque_, command_velocity_, position};
+        // A return to the active target cancels any newer, unsent target.
+        // After a lost reply even the previous acknowledged position may need restoring.
+        if (in_flight_ ? in_flight_->matches(target)
+                       : (!failed_command_ && last_command_.matches(target))) {
+            pending_command_.reset();
+            return false;
         }
-        queue_cv_.notify_one();
-        
-        stopped_ = false;
-        last_command_ = position_command_;
-        {
-            std::lock_guard<std::mutex> lock(dynamics_mutex_);
-            dynamics_dirty_ = false;
-        }
-        
-        RCLCPP_INFO(logger_, "Gripper command queued: pos=%d, force=%d, vel=%d (physical: %.6f m, normalized: %.3f)",
-                    pos_set, trq_set, vel_set, position_command_, normalized_command);
-        return true;
+        if (pending_command_ && pending_command_->matches(target)) return false;
+        pending_command_ = target;
     }
-    
-    return false;
+    queue_cv_.notify_one();
+    return true;
 }
 
 bool JodellGripper::gripInit(rokae::ArRobot& robot) {
@@ -277,7 +248,7 @@ bool JodellGripper::gripInit(rokae::ArRobot& robot) {
     return true;
 }
 
-void JodellGripper::gripMove(rokae::ArRobot& robot, int trq_set, int vel_set, int pos_set) {
+bool JodellGripper::gripMove(rokae::ArRobot& robot, int trq_set, int vel_set, int pos_set) {
     std::error_code ec;
     
     // 构建控制数据
@@ -293,14 +264,11 @@ void JodellGripper::gripMove(rokae::ArRobot& robot, int trq_set, int vel_set, in
     robot.XPRWModbusRTUReg(SLAVE_ADDRESS, INIT_FUNC_CODE, INIT_REG_ADDR, "int16", 
                            num_write, trq_set_vec, false, ec);
     if (ec) {
-        // RG75在启动实际运动时可能已经接受命令，但SDK未在超时窗口内
-        // 收到正常应答。后续FC04状态读取负责确认实际执行结果。
-        RCLCPP_DEBUG_THROTTLE(
-            logger_, *clock_, 1000,
-            "Jodell movement command was not acknowledged normally; "
-            "execution will be checked by status reads: %s",
-            ec.message().c_str());
+        RCLCPP_WARN_THROTTLE(logger_, *clock_, 1000,
+                             "Jodell write not acknowledged (pos=%d): %s",
+                             pos_set, ec.message().c_str());
     }
+    return !ec;
 }
 
 bool JodellGripper::gripGetInitStatus(
@@ -446,8 +414,34 @@ void JodellGripper::readStatusInBackground() {
     }
 }
 
-void JodellGripper::sendCommand(rokae::ArRobot& robot, int pos_set, int trq_set, int vel_set) {
-    gripMove(robot, trq_set, vel_set, pos_set);
+bool JodellGripper::takeCommandLocked(Command& cmd) {
+    // Use backoff slots for FC04 reads. A changed target can go immediately.
+    if (reads_remaining_ > 0) {
+        --reads_remaining_;
+        if (!pending_command_ || failed_command_->matches(*pending_command_)) return false;
+    }
+    if (!pending_command_ || in_flight_) return false;
+    cmd = *pending_command_;
+    in_flight_ = cmd;
+    pending_command_.reset();
+    return true;
+}
+
+void JodellGripper::finishCommand(bool acknowledged) {
+    std::lock_guard lock(queue_mutex_);
+    if (!in_flight_) return;
+    if (acknowledged) {
+        last_command_ = *in_flight_;
+        failed_command_.reset();
+        retry_delay_slots_ = reads_remaining_ = 0;
+    } else {
+        retry_delay_slots_ = failed_command_ && failed_command_->matches(*in_flight_)
+            ? std::min(2 * retry_delay_slots_, MAX_RETRY_DELAY_SLOTS) : 1;
+        reads_remaining_ = retry_delay_slots_;
+        failed_command_ = *in_flight_;
+    }
+    // Only the next control cycle can resubmit a failed target. Keep any newer pending one.
+    in_flight_.reset();
 }
 
 void JodellGripper::commandThreadFunction() {
@@ -470,32 +464,22 @@ void JodellGripper::commandThreadFunction() {
                 break;
             }
 
-            // 命令优先；没有新命令时，本事务槽用于读取状态。
-            if (!command_queue_.empty()) {
-                cmd = command_queue_.front();
-                command_queue_.pop();
-                has_command = true;
-            }
+            has_command = takeCommandLocked(cmd);
         }
 
         const auto transaction_start = Clock::now();
         if (initialized_.load(std::memory_order_acquire) && robot_ptr_ != nullptr) {
-            try {
-                if (has_command) {
-                    sendCommand(*robot_ptr_, cmd.pos_set, cmd.trq_set, cmd.vel_set);
-                    RCLCPP_DEBUG(logger_,
-                                 "Gripper command sent from queue: pos=%d, trq=%d, vel=%d",
-                                 cmd.pos_set, cmd.trq_set, cmd.vel_set);
-                } else {
-                    readStatusInBackground();
+            if (has_command) {
+                bool acknowledged = false;
+                try {
+                    acknowledged = gripMove(*robot_ptr_, cmd.trq_set, cmd.vel_set, cmd.pos_set);
+                } catch (const std::exception& e) {
+                    RCLCPP_ERROR_THROTTLE(logger_, *clock_, 1000,
+                                          "Jodell write failed: %s", e.what());
                 }
-            } catch (const std::exception& e) {
-                RCLCPP_ERROR_THROTTLE(
-                    logger_,
-                    *clock_,
-                    1000,
-                    "Failed to send gripper command from queue: %s", e.what()
-                );
+                finishCommand(acknowledged);
+            } else {
+                readStatusInBackground();
             }
         }
 

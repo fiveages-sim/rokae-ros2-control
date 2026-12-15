@@ -303,8 +303,21 @@ For RG75, position remains the physical opening distance in meters
 (`0.0` to `0.038372`) for the RViz prismatic joint. The preferred dynamics
 parameters are the normalized instance-local `tool_torque` and
 `tool_velocity`; they are converted to the RG75 force and velocity bytes
-(`0` to `255`). Reported `velocity` and `effort` state interfaces expose the
-raw velocity and force bytes read from status register `0x07D2`.
+(`0` to `255`). The `velocity` state reports the low byte of `0x07D2`.
+The `effort` state reports object detection from bits 7–6 of `0x07D0`
+as 0 or 1.
+
+The initial position seeds the command baseline. During operation, only a
+successful SDK write advances it. The driver tracks queued and in-flight
+targets separately, including force and velocity. An acknowledgement
+does not establish that motion has finished.
+
+After an SDK error or exception, the next control cycle can submit the same
+target again. Repeated failures of that target leave 1, 2, 4, then 8 slots
+for status reads between writes within the shared 15 Hz limit. A changed
+target bypasses the delay. Retries continue while the control loop keeps
+requesting the target. A lost acknowledgement can cause a duplicate write,
+and a held command may execute when communication recovers.
 
 ## ERG32-150 rotating gripper (absolute position)
 

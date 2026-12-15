@@ -11,7 +11,7 @@
 #include <memory>
 #include <cmath>
 #include <thread>
-#include <queue>
+#include <optional>
 #include <mutex>
 #include <condition_variable>
 #include <atomic>
@@ -109,7 +109,6 @@ private:
     std::string joint_name_;                 // 夹爪关节名称（如果为空则表示未配置夹爪）
     int command_torque_ = 255;               // 命令力矩原始字节值 (0-255)
     int command_velocity_ = 100;             // 命令速度原始字节值 (0-255)
-    std::mutex dynamics_mutex_;
 
     // 夹爪状态
     double position_ = 0.0;                  // 夹爪位置 (0.0-1.0，内部归一化值)
@@ -117,9 +116,7 @@ private:
     double velocity_ = 0.0;                  // 夹爪速度状态（设备原始字节值 0-255）
     double effort_ = 0.0;                    // 夹爪力状态（设备原始字节值 0-255）
     double position_command_ = 0.0;          // 夹爪位置命令 (米，用于hardware interface输入)
-    double last_command_ = 0.0;              // 上一次夹爪命令 (米)
     bool stopped_ = true;                    // 夹爪是否停止
-    bool dynamics_dirty_ = false;            // 速度/力矩参数是否需要重发
     uint8_t status_byte_ = 0;                // 状态字节
     uint8_t error_code_ = 0;                 // 错误码字节
     std::atomic<bool> initialized_ = false;  // 夹爪是否已初始化（跨线程发布robot_ptr_）
@@ -132,9 +129,22 @@ private:
         int pos_set;
         int trq_set;
         int vel_set;
+        double position_m;
+
+        bool matches(const Command& other) const {
+            return std::abs(position_m - other.position_m) <= MAX_OPENING_DISTANCE * 0.01 &&
+                   trq_set == other.trq_set && vel_set == other.vel_set;
+        }
     };
-    std::queue<Command> command_queue_;      // 命令队列
-    std::mutex queue_mutex_;                 // 队列互斥锁
+    // queue_mutex_ protects the dynamics and all command state. Never hold it during SDK calls.
+    std::mutex queue_mutex_;
+    Command last_command_;  // Startup baseline, then only acknowledged writes.
+    std::optional<Command> pending_command_;
+    std::optional<Command> in_flight_;
+    std::optional<Command> failed_command_;
+    int retry_delay_slots_ = 0;
+    int reads_remaining_ = 0;
+    static constexpr int MAX_RETRY_DELAY_SLOTS = 8;
     std::condition_variable queue_cv_;       // 队列条件变量
     std::thread command_thread_;              // 后台命令处理线程
     std::atomic<bool> thread_running_ = false;  // 线程运行标志
@@ -179,7 +189,7 @@ private:
      * @param vel_set 速度设置 (0-255)
      * @param pos_set 位置设置 (0-255)
      */
-    void gripMove(rokae::ArRobot& robot, int trq_set, int vel_set, int pos_set);
+    bool gripMove(rokae::ArRobot& robot, int trq_set, int vel_set, int pos_set);
 
     /**
      * @brief 获取Jodell电爪初始化状态
@@ -200,7 +210,8 @@ private:
     void updateStatusFromRegisters(const std::vector<int>& robot_stats);
     bool copyStatusSnapshot();
     bool readStatusInternal(rokae::ArRobot& robot);
-    void sendCommand(rokae::ArRobot& robot, int pos_set, int trq_set, int vel_set);
+    bool takeCommandLocked(Command& cmd);
+    void finishCommand(bool acknowledged);
     
     // 后台线程处理函数
     void commandThreadFunction();
