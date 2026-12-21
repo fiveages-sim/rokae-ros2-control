@@ -5,6 +5,7 @@
 #include <hardware_interface/types/hardware_interface_return_values.hpp>
 #include <rcl_interfaces/msg/set_parameters_result.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <std_srvs/srv/trigger.hpp>
 #include <rclcpp_lifecycle/state.hpp>
 
 // xCoreSDK includes
@@ -67,6 +68,9 @@ namespace rokae_ros2_control {
         hardware_interface::CallbackReturn on_error(const rclcpp_lifecycle::State &previous_state) override;
         hardware_interface::CallbackReturn on_shutdown(const rclcpp_lifecycle::State &previous_state) override;
         hardware_interface::CallbackReturn on_cleanup(const rclcpp_lifecycle::State &previous_state) override;
+
+        hardware_interface::return_type perform_command_mode_switch(
+            const std::vector<std::string> &start, const std::vector<std::string> &stop) override;
 
         /**
          * @brief 导出状态接口（位置、速度、力矩）
@@ -156,10 +160,18 @@ namespace rokae_ros2_control {
         // callback owns the command consumer and its filter state.
         detail::LatestFrame<PositionCommand> position_commands_;
         detail::LatestFrame<PositionCommand> position_resets_;
-        std::uint64_t write_generation_{0};
+        std::atomic<std::uint64_t> write_generation_{0};
+        // Serialize controller claims with mode changes, never block the control loop.
+        std::mutex claim_mutex_;
+        std::vector<std::string> arm_interfaces_;
+        unsigned claimed_mask_{0};
+        std::atomic<std::uint64_t> pending_position_generation_{0};
+        rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr position_ready_service_;
+        bool positionReady();
         // Prepared outside the SDK callback under control_mode_mutex_.
         PositionReset position_reset_;
-        void resetPositionTarget(const JointPositions &positions, const JointPositions &velocities = {});
+        void resetPositionTarget(const JointPositions &positions, const JointPositions &velocities = {},
+                                 bool await_controller = false);
         void publishPositionCommand();
         bool reseedPositionCommand(PositionCommand &target);
         rokae::JointPosition buildPositionCommand(PositionCommand &target, bool &send_anchor);
@@ -225,6 +237,7 @@ namespace rokae_ros2_control {
         // 状态接收相关
         std::atomic<bool> state_receive_started_{false};
         struct StateSnapshot {
+            std::uint64_t move_generation{0};
             std::array<double, 7> positions{};
             std::array<double, 7> velocities{};
             std::array<double, 7> efforts{};
@@ -275,7 +288,7 @@ namespace rokae_ros2_control {
         rcl_interfaces::msg::SetParametersResult paramCallback(
             const std::vector<rclcpp::Parameter> &params);
 
-        bool syncPositionCommandsToCurrentState(bool stopped_move);
+        bool syncPositionCommandsToCurrentState(bool stopped_move, bool await_controller);
 
         void resetCommandFilters(const PositionReset &reset);
 

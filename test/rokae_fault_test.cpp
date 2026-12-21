@@ -79,6 +79,7 @@ public:
     static void fault(RokaeHardware& hardware) { hardware.latchRealtimeFault(); }
     static void start(RokaeHardware& hardware) { hardware.startRealtimeControl(); }
     static void stop(RokaeHardware& hardware) { hardware.stopRealtimeControl(); }
+    static bool ready(RokaeHardware& hardware) { return hardware.positionReady(); }
     static bool running(const RokaeHardware& hardware) { return hardware.rt_control_running_; }
     static void setRunning(RokaeHardware& hardware, bool running) { hardware.rt_control_running_ = running; }
     static const std::array<double, 7>& impedance(const RokaeHardware& hardware) { return hardware.joint_impedance_; }
@@ -708,10 +709,74 @@ TEST_P(RokaeModeSwitch, StartsAtMeasuredPositionAndDiscardsPreviousTargets) {
 
     ASSERT_EQ(hardware.write(rclcpp::Time{}, period), hardware_interface::return_type::OK);
     EXPECT_EQ(RokaeHardwareTestPeer::commands(hardware), measured);
+    if (std::string(targetMode()) == "POSITION") {
+        state.move_generation = target.generation;
+        ASSERT_TRUE(RokaeHardwareTestPeer::publish(hardware, state));
+        ASSERT_EQ(hardware.read(rclcpp::Time{}, period), hardware_interface::return_type::OK);
+        RokaeHardwareTestPeer::setRunning(hardware, true);
+        ASSERT_EQ(hardware.perform_command_mode_switch({"position_sync_joint0/position"}, {}),
+                  hardware_interface::return_type::OK);
+        RokaeHardwareTestPeer::setRunning(hardware, false);
+    }
     RokaeHardwareTestPeer::setCommands(hardware, 0.2);
     ASSERT_EQ(hardware.write(rclcpp::Time{}, period), hardware_interface::return_type::OK);
     RokaeHardwareTestPeer::nextCommand(hardware, target, send_anchor);
     EXPECT_EQ(target.positions, (std::array<double, 7>{0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2}));
+}
+
+TEST_F(RokaeStartup, PositionReturnRequiresReleaseFreshReadAndResetWrite) {
+    using Peer = RokaeHardwareTestPeer;
+    using Result = hardware_interface::return_type;
+    RokaeHardware hardware;
+    auto p = parameters("return_arm", true);
+    p.hardware_info.hardware_parameters["ctrl_mode"] = "JOINT_IMPEDANCE";
+    ASSERT_EQ(hardware.init(p), hardware_interface::CallbackReturn::SUCCESS);
+    Peer::activateForTest(hardware);
+    const auto interfaces = hardware.get_node()->get_parameter("arm_position_interfaces").as_string_array();
+    ASSERT_EQ(interfaces.size(), 7u);
+    const auto period = rclcpp::Duration::from_seconds(0.002);
+    const auto position = [&] {
+        return hardware.get_node()->set_parameter(rclcpp::Parameter("ctrl_mode", "POSITION"));
+    };
+    ASSERT_EQ(hardware.perform_command_mode_switch(interfaces, {}), Result::OK);
+    EXPECT_NE(position().reason.find("return_to_position"), std::string::npos);
+    ASSERT_EQ(hardware.perform_command_mode_switch({"right_hand_gripper_joint/position"}, interfaces),
+              Result::OK);
+
+    Peer::Snapshot state;
+    state.positions.fill(0.95);
+    ASSERT_TRUE(Peer::publish(hardware, state));
+    ASSERT_EQ(hardware.read(rclcpp::Time{}, period), Result::OK);
+    ASSERT_TRUE(position().successful);
+    Peer::Command target;
+    bool anchor = Peer::reseed(hardware, target);
+    ASSERT_TRUE(anchor);
+    Peer::setRunning(hardware, true);
+    EXPECT_FALSE(Peer::ready(hardware));
+    EXPECT_EQ(hardware.perform_command_mode_switch(interfaces, {}), Result::ERROR);
+    state.move_generation = target.generation;
+    ASSERT_TRUE(Peer::publish(hardware, state));
+    EXPECT_FALSE(Peer::ready(hardware));
+    ASSERT_EQ(hardware.read(rclcpp::Time{}, period), Result::OK);
+    EXPECT_FALSE(Peer::ready(hardware));
+    for (int i = 0; i < 100; ++i) {
+        Peer::setCommands(hardware, 1.0);
+        ASSERT_EQ(hardware.write(rclcpp::Time{}, period), Result::OK);
+        Peer::nextCommand(hardware, target, anchor);
+        EXPECT_EQ(target.positions, state.positions);
+    }
+    EXPECT_TRUE(Peer::ready(hardware));
+    Peer::ageState(hardware, std::chrono::milliseconds(100));
+    EXPECT_FALSE(Peer::ready(hardware));
+    state.positions.fill(0.951);
+    ASSERT_TRUE(Peer::publish(hardware, state));
+    ASSERT_EQ(hardware.read(rclcpp::Time{}, period), Result::OK);
+    EXPECT_EQ(hardware.perform_command_mode_switch(interfaces, {}), Result::OK);
+    ASSERT_EQ(hardware.write(rclcpp::Time{}, period), Result::OK);
+    Peer::nextCommand(hardware, target, anchor);
+    EXPECT_EQ(target.positions, state.positions);
+    Peer::setRunning(hardware, false);
+    EXPECT_FALSE(Peer::ready(hardware));
 }
 
 TEST_P(RokaeModeSwitch, StaleOrMissingStateRejectsSwitchWithoutChangingCommands) {

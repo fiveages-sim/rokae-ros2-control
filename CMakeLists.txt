@@ -4,9 +4,9 @@ project(rokae_ros2_control)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-if (CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     add_compile_options(-Wall -Wextra -Wpedantic)
-endif ()
+endif()
 
 # Generate symbols for IDE indexer
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -17,6 +17,7 @@ find_package(hardware_interface REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(std_srvs REQUIRED)
 find_package(rclcpp_lifecycle REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(PkgConfig REQUIRED)
@@ -62,6 +63,7 @@ target_link_libraries(${PROJECT_NAME} PUBLIC
         ${hardware_interface_TARGETS}
         ${geometry_msgs_TARGETS}
         ${tf2_ros_TARGETS}
+        ${std_srvs_TARGETS}
         ${rclcpp_TARGETS}
         ${rclcpp_lifecycle_TARGETS}
         ${pluginlib_TARGETS}
@@ -89,8 +91,12 @@ install(
         RUNTIME DESTINATION bin
 )
 
-if (BUILD_TESTING)
+install(PROGRAMS scripts/return_to_position DESTINATION lib/${PROJECT_NAME})
+
+if(BUILD_TESTING)
     find_package(ament_cmake_gtest REQUIRED)
+    find_package(ament_cmake_pytest REQUIRED)
+    ament_add_pytest_test(return_to_position_test test/test_return_to_position.py)
     ament_add_gtest(gravity_orientation_test test/gravity_orientation_test.cpp)
     target_include_directories(gravity_orientation_test PRIVATE src ${EIGEN3_INCLUDE_DIRS})
     ament_add_gtest(erg32_test test/erg32_test.cpp)
@@ -118,9 +124,9 @@ if (BUILD_TESTING)
     target_link_libraries(startup_reset_test ${PROJECT_NAME})
     find_package(ament_lint_auto REQUIRED)
     ament_lint_auto_find_test_dependencies()
-endif ()
+endif()
 
-ament_export_dependencies(hardware_interface geometry_msgs tf2_ros rclcpp rclcpp_lifecycle pluginlib)
+ament_export_dependencies(hardware_interface std_srvs geometry_msgs tf2_ros rclcpp rclcpp_lifecycle pluginlib)
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
 
 ament_package()

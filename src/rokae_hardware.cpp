@@ -525,6 +525,17 @@ namespace rokae_ros2_control {
             return hardware_interface::CallbackReturn::ERROR;
         }
         arm_joint_count_ = static_cast<size_t>(arm_joint_count);
+        for (size_t i = 0; i < arm_joint_count_; ++i)
+            arm_interfaces_.push_back(joint_names_[i] + "/position");
+        rcl_interfaces::msg::ParameterDescriptor descriptor;
+        descriptor.read_only = true;
+        get_node()->declare_parameter("arm_position_interfaces", arm_interfaces_, descriptor, true);
+        position_ready_service_ = get_node()->create_service<std_srvs::srv::Trigger>(
+            "~/position_ready", [this](std_srvs::srv::Trigger::Request::SharedPtr,
+                                       std_srvs::srv::Trigger::Response::SharedPtr response) {
+                response->success = positionReady();
+                response->message = response->success ? "POSITION ready" : "Waiting for POSITION feedback and write";
+            });
         command_filters_.assign(arm_joint_count_, DoubleSFilter{});
         for (auto &filter : command_filters_) {
             filter.v_min = -command_filter_max_velocity_;
@@ -1018,6 +1029,16 @@ namespace rokae_ros2_control {
         }
         std::unique_lock<std::mutex> control_mode_lock(control_mode_mutex_, std::defer_lock);
         if (ctrl_mode_changed || joint_impedance_changed || cartesian_impedance_changed) control_mode_lock.lock();
+        std::unique_lock<std::mutex> claims(claim_mutex_, std::defer_lock);
+        if (ctrl_mode_changed && hardware_active_) {
+            claims.lock();
+            if (next_ctrl_mode == Mode::jointPosition && claimed_mask_) {
+                result.successful = false;
+                result.reason = "Deactivate the arm controller first: ros2 run rokae_ros2_control return_to_position "
+                                + std::string(get_node()->get_fully_qualified_name());
+                return result;
+            }
+        }
         const bool restart_rt_move = rt_control_running_ && ctrl_mode_changed;
         if (restart_rt_move) {
             rt_move_restart_requested_ = true;
@@ -1036,7 +1057,7 @@ namespace rokae_ros2_control {
         }
 
         if (ctrl_mode_changed && hardware_active_) {
-            if (!syncPositionCommandsToCurrentState(restart_rt_move)) {
+            if (!syncPositionCommandsToCurrentState(restart_rt_move, next_ctrl_mode == Mode::jointPosition)) {
                 // A move already stopped for this switch must not resume with
                 // the old commands after failing to obtain a current position.
                 if (restart_rt_move) latchRealtimeFault();
@@ -1077,13 +1098,13 @@ namespace rokae_ros2_control {
         return result;
     }
 
-    bool RokaeHardware::syncPositionCommandsToCurrentState(bool stopped_move) {
+    bool RokaeHardware::syncPositionCommandsToCurrentState(bool stopped_move, bool await_controller) {
         if (!stopped_move) {
             const auto snapshot = stateSnapshot();
             const auto now = std::chrono::steady_clock::now();
             if (snapshot.valid && snapshot.updated_at <= now &&
                 now - snapshot.updated_at <= kStateSnapshotMaxAge) {
-                resetPositionTarget(snapshot.positions, snapshot.velocities);
+                resetPositionTarget(snapshot.positions, snapshot.velocities, await_controller);
                 return true;
             }
         }
@@ -1100,7 +1121,7 @@ namespace rokae_ros2_control {
                                 [](double value) { return std::isfinite(value); })) {
                     JointPositions target;
                     std::copy(positions.begin(), positions.end(), target.begin());
-                    resetPositionTarget(target);
+                    resetPositionTarget(target, {}, await_controller);
                     return true;
                 }
                 RCLCPP_ERROR(get_node()->get_logger(),
@@ -1114,11 +1135,54 @@ namespace rokae_ros2_control {
         return false;
     }
 
-    void RokaeHardware::resetPositionTarget(const JointPositions &positions, const JointPositions &velocities) {
+    void RokaeHardware::resetPositionTarget(const JointPositions &positions, const JointPositions &velocities,
+                                            bool await_controller) {
         position_reset_.command.positions = positions;
         ++position_reset_.command.generation;
         position_reset_.velocities = velocities;
+        // Close the command gate before write() can consume this generation.
+        pending_position_generation_ = await_controller ? position_reset_.command.generation : 0;
         position_resets_.publish(position_reset_.command);
+    }
+
+    bool RokaeHardware::positionReady() {
+        std::lock_guard<std::mutex> lock(control_mode_mutex_);
+        const auto snapshot = stateSnapshot();
+        const auto generation = position_reset_.command.generation;
+        return hardware_active_ && rt_control_running_ && !rt_control_faulted_ &&
+               ctrl_mode_ == Mode::jointPosition && generation != 0 &&
+               write_generation_ == generation && snapshot.valid && snapshot.move_generation == generation &&
+               std::chrono::steady_clock::now() - snapshot.updated_at <= kStateSnapshotMaxAge;
+    }
+
+    hardware_interface::return_type RokaeHardware::perform_command_mode_switch(
+        const std::vector<std::string> &start, const std::vector<std::string> &stop) {
+        using Result = hardware_interface::return_type;
+        const auto mask = [this](const auto &interfaces) {
+            unsigned bits = 0;
+            for (size_t i = 0; i < arm_interfaces_.size(); ++i)
+                if (std::find(interfaces.begin(), interfaces.end(), arm_interfaces_[i]) != interfaces.end())
+                    bits |= 1u << i;
+            return bits;
+        };
+        const auto added = mask(start), removed = mask(stop);
+        if (!(added | removed)) return Result::OK;
+        std::unique_lock<std::mutex> lock(claim_mutex_, std::try_to_lock);
+        if (!lock) return Result::ERROR;
+        const auto pending = pending_position_generation_.load();
+        if (added && pending) {
+            // Same controller-manager thread as read()/write(). Recheck at activation.
+            if (!hardware_active_ || !rt_control_running_ || rt_control_faulted_ || !read_snapshot_.valid ||
+                read_snapshot_.generation != feedback_generation_ || read_snapshot_.move_generation != pending ||
+                write_generation_ != pending || std::chrono::steady_clock::now() - read_snapshot_.updated_at >
+                    kStateSnapshotMaxAge) return Result::ERROR;
+            // The first write can precede the newly activated controller's first update.
+            std::copy(read_snapshot_.positions.begin(), read_snapshot_.positions.end(),
+                      joint_position_commands_.begin());
+            pending_position_generation_ = 0;
+        }
+        claimed_mask_ = (claimed_mask_ & ~removed) | added;
+        return Result::OK;
     }
 
     void RokaeHardware::publishPositionCommand() {
@@ -1128,6 +1192,9 @@ namespace rokae_ros2_control {
             // Only the controller-manager thread updates these interfaces.
             std::copy(command.positions.begin(), command.positions.end(), joint_position_commands_.begin());
             write_generation_ = command.generation;
+        } else if (pending_position_generation_ != 0) {
+            // Keep the SDK target at the measured anchor until controller activation.
+            return;
         } else {
             std::copy_n(joint_position_commands_.begin(), arm_joint_count_, command.positions.begin());
             command.generation = write_generation_;
@@ -1815,6 +1882,7 @@ namespace rokae_ros2_control {
                 // The SDK already updated this frame before entering the callback.
                 // Publish a complete frame without waiting for the ROS reader.
                 StateSnapshot snapshot;
+                snapshot.move_generation = target.generation;
                 if (arm_robot_->getStateData(rokae::RtSupportedFields::jointPos_m, snapshot.positions) != 0 ||
                     arm_robot_->getStateData(rokae::RtSupportedFields::jointVel_m, snapshot.velocities) != 0 ||
                     arm_robot_->getStateData(rokae::RtSupportedFields::tau_m, snapshot.efforts) != 0 ||

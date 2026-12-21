@@ -254,8 +254,35 @@ hardware:
 
 ```bash
 ros2 param set /YOUR_ROKAE_NODE ctrl_mode CARTESIAN_IMPEDANCE
-ros2 param set /YOUR_ROKAE_NODE ctrl_mode POSITION
+ros2 run rokae_ros2_control return_to_position --left   # 仅左臂
+ros2 run rokae_ros2_control return_to_position --right  # 仅右臂
+ros2 run rokae_ros2_control return_to_position --all    # 双臂
+ros2 run rokae_ros2_control return_to_position          # 默认双臂
 ```
+
+从任一阻抗模式切回 `POSITION` 前，请先结束运动任务并停止外部持续发目标。
+左右臂分别对应 `ar5_left_system`、`ar5_right_system`，默认与 `/controller_manager`
+同命名空间。使用 `-c /robot/controller_manager` 时会查找 `/robot/ar5_left_system`
+和 `/robot/ar5_right_system`。三个选项互斥。若节点名称不同，仍可直接指定单个节点，
+例如 `ros2 run rokae_ros2_control return_to_position /ar5System`。
+
+双臂模式先检查两侧服务、硬件和关节接口，缺少一侧时退出。脚本根据只读参数
+`arm_position_interfaces` 查找占用七个关节位置接口的 OCS2 Arm 或 WBC 控制器，
+在一次请求中停用需要切换的控制器，保持硬件 ACTIVE。随后并发请求两侧切换，
+已经处于 POSITION 的一侧只检查就绪状态。两台控制柜独立执行，不保证同一时刻切换。
+全部就绪后统一激活原控制器，重新进入 HOLD。若一侧切换失败，不自动回滚另一侧，
+也不自动激活已停用的控制器。
+
+**共享控制器只重启一次。即便指定单臂，另一只手臂、腰部等由同一控制器管理的关节
+也会暂停并重新初始化目标**。独立的夹爪控制器不受影响。
+
+驱动拒绝在机械臂位置接口仍被占用时通过参数直接切回 POSITION。释放接口后，
+驱动保持切换时的实测位置。命令轮询硬件节点的 `~/position_ready`（`std_srvs/srv/Trigger`），
+等待本次 SDK 运动的新反馈进入 read()、位置回写进入 write()，再激活原控制器。
+反馈超过 50 ms 视为过期。等待 5 秒仍未就绪时退出，不自动恢复旧目标。
+失败后用 `ros2 control list_controllers`、`ros2 control list_hardware_components` 和
+`ros2 service call /YOUR_ROKAE_NODE/position_ready std_srvs/srv/Trigger '{}'` 核对状态。
+若已处于 POSITION，重复执行命令只检查就绪状态，不会启动已停用的控制器。
 
 `cartesian_impedance` 只能在已选 `POSITION` 时单独修改，不能和模式切换
 放在同一参数请求中；ROS 参数与 `joint_impedance` 一样是浮点数组（例如
