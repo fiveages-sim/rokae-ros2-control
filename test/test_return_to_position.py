@@ -23,11 +23,9 @@ def rig(request):
     right = rclpy.create_node('ar5_right_system', namespace=ns)
     other = [f'right_{i}/position' for i in range(7)]
     right.declare_parameter('ctrl_mode', 'JOINT_IMPEDANCE')
-    right.declare_parameter('arm_position_interfaces', other)
     client = rclpy.create_node('client', namespace=ns)
     joints = [f'joint_{i}/position' for i in range(7)]
     server.declare_parameter('ctrl_mode', 'CARTESIAN_IMPEDANCE')
-    server.declare_parameter('arm_position_interfaces', joints)
     owner = ControllerState(
         name='shared', state='active', claimed_interfaces=joints + other + ['waist/position'],
         type='ocs2_wbc_controller/Ocs2WbcController')
@@ -39,13 +37,17 @@ def rig(request):
     events = []
 
     def components(request, response):
-        arm = HardwareComponentState()
+        arm = HardwareComponentState(name='ar5_left_system')
         arm.state.label = 'active'
         arm.command_interfaces = [HardwareInterface(name=j, is_available=True) for j in joints]
-        second = HardwareComponentState()
+        arm.command_interfaces.insert(0, HardwareInterface(
+            name='gripper/position', is_available=True))
+        second = HardwareComponentState(name='ar5_right_system')
         second.state.label = 'active'
         second.command_interfaces = [HardwareInterface(name=j, is_available=True) for j in other]
-        response.component = [arm, second]
+        second.command_interfaces.extend(
+            HardwareInterface(name=f'finger_{i}/position', is_available=True) for i in range(6))
+        response.component = [second, arm]
         return response
 
     def controllers(request, response):
@@ -186,3 +188,28 @@ def test_already_in_position_side_is_only_checked(rig):
     make().run()
     assert events[0] == 'right:POSITION'
     assert events.count('inactive') == events.count('active') == 1
+
+
+def test_ambiguous_tool_claim_refused_before_stop(rig):
+    make, owner, events, _ = rig
+    owner.claimed_interfaces.append('gripper/position')
+    with pytest.raises(RuntimeError, match='all seven'):
+        make('--left').run()
+    assert not events
+
+
+def test_wrong_hardware_component_refused_before_stop(rig, monkeypatch):
+    make, _, events, _ = rig
+    command = make('--left')
+    call = command.call
+
+    def rename(client, request, *args):
+        response = call(client, request, *args)
+        if client == command.hardware:
+            response.component[-1].name = 'different_arm'
+        return response
+
+    monkeypatch.setattr(command, 'call', rename)
+    with pytest.raises(RuntimeError, match='matching ACTIVE'):
+        command.run()
+    assert not events

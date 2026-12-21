@@ -266,9 +266,10 @@ ros2 run rokae_ros2_control return_to_position          # 默认双臂
 和 `/robot/ar5_right_system`。三个选项互斥。若节点名称不同，仍可直接指定单个节点，
 例如 `ros2 run rokae_ros2_control return_to_position /ar5System`。
 
-双臂模式先检查两侧服务、硬件和关节接口，缺少一侧时退出。脚本根据只读参数
-`arm_position_interfaces` 查找占用七个关节位置接口的 OCS2 Arm 或 WBC 控制器，
-在一次请求中停用需要切换的控制器，保持硬件 ACTIVE。随后并发请求两侧切换，
+双臂模式先检查两侧服务、硬件和关节接口，缺少一侧时退出。脚本按硬件节点短名匹配
+`list_hardware_components` 返回的组件，并用 `list_controllers` 查询活动 OCS2 Arm 或 WBC
+控制器占用的位置接口。每个组件必须恰好匹配一个控制器的七个位置接口，独立夹爪和
+灵巧手接口不计入。自定义硬件节点的短名需与组件名一致。脚本在一次请求中停用需要切换的控制器，保持硬件 ACTIVE。随后并发请求两侧切换，
 已经处于 POSITION 的一侧只检查就绪状态。两台控制柜独立执行，不保证同一时刻切换。
 全部就绪后统一激活原控制器，重新进入 HOLD。若一侧切换失败，不自动回滚另一侧，
 也不自动激活已停用的控制器。

@@ -12,14 +12,13 @@ from std_srvs.srv import Trigger
 
 
 def find_owner(controllers, interfaces):
-    owners = [c for c in controllers if c.state == 'active'
+    # A component can also export gripper or hand position interfaces.
+    types = ('ocs2_arm_controller/Ocs2ArmController', 'ocs2_wbc_controller/Ocs2WbcController')
+    owners = [c for c in controllers if c.state == 'active' and c.type in types
               and interfaces.intersection(c.claimed_interfaces)]
-    if len(owners) != 1 or not interfaces.issubset(owners[0].claimed_interfaces):
-        raise RuntimeError('Expected one active controller claiming all seven arm joints')
+    if len(owners) != 1 or len(interfaces.intersection(owners[0].claimed_interfaces)) != 7:
+        raise RuntimeError('Expected one active OCS2 controller claiming all seven arm joints')
     owner = owners[0]
-    if owner.type not in ('ocs2_arm_controller/Ocs2ArmController',
-                          'ocs2_wbc_controller/Ocs2WbcController'):
-        raise RuntimeError(f'Unsupported controller {owner.name} ({owner.type})')
     return owner.name
 
 
@@ -63,13 +62,15 @@ class ReturnToPosition:
         for client in (arm.get, arm.set, arm.ready):
             if not client.wait_for_service(timeout_sec=3.0):
                 raise RuntimeError(f'Unavailable service {client.srv_name}')
-        mode, joints = self.call(arm.get, GetParameters.Request(
-            names=['ctrl_mode', 'arm_position_interfaces'])).values
-        arm.interfaces = set(joints.string_array_value)
-        if len(arm.interfaces) != 7 or not any(
-                h.state.label == 'active' and arm.interfaces.issubset(
-                    i.name for i in h.command_interfaces if i.is_available) for h in components):
-            raise RuntimeError(f'{arm.name}: expected seven available joints on ACTIVE hardware')
+        component_name = arm.name.rsplit('/', 1)[-1]
+        matches = [h for h in components if h.name == component_name]
+        if len(matches) != 1 or matches[0].state.label != 'active':
+            raise RuntimeError(f'{arm.name}: expected one matching ACTIVE hardware component')
+        arm.interfaces = {i.name for i in matches[0].command_interfaces
+                          if i.is_available and i.name.endswith('/position')}
+        if len(arm.interfaces) < 7:
+            raise RuntimeError(f'{arm.name}: fewer than seven available position interfaces')
+        mode, = self.call(arm.get, GetParameters.Request(names=['ctrl_mode'])).values
         normalized = ''.join(mode.string_value.upper().split()).replace('_', '').replace('-', '')
         if normalized == 'POSITION':
             if not self.call(arm.ready, Trigger.Request()).success:
@@ -123,7 +124,7 @@ class ReturnToPosition:
                 raise RuntimeError(f'Unavailable service {client.srv_name}')
         components = self.call(self.hardware, ListHardwareComponents.Request()).component
         changing = [arm for arm in self.arms if self.inspect(arm, components)]
-        if len(set.union(*(arm.interfaces for arm in self.arms))) != 7 * len(self.arms):
+        if len(self.arms) == 2 and self.arms[0].interfaces & self.arms[1].interfaces:
             raise RuntimeError('Selected arms have overlapping interfaces')
         if not changing:
             self.node.get_logger().info('Already in POSITION, controllers unchanged')

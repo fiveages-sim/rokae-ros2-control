@@ -732,8 +732,10 @@ TEST_F(RokaeStartup, PositionReturnRequiresReleaseFreshReadAndResetWrite) {
     p.hardware_info.hardware_parameters["ctrl_mode"] = "JOINT_IMPEDANCE";
     ASSERT_EQ(hardware.init(p), hardware_interface::CallbackReturn::SUCCESS);
     Peer::activateForTest(hardware);
-    const auto interfaces = hardware.get_node()->get_parameter("arm_position_interfaces").as_string_array();
-    ASSERT_EQ(interfaces.size(), 7u);
+    EXPECT_FALSE(hardware.get_node()->has_parameter("arm_position_interfaces"));
+    std::vector<std::string> interfaces;
+    for (size_t i = 0; i < 7; ++i)
+        interfaces.push_back(p.hardware_info.joints[i].name + "/position");
     const auto period = rclcpp::Duration::from_seconds(0.002);
     const auto position = [&] {
         return hardware.get_node()->set_parameter(rclcpp::Parameter("ctrl_mode", "POSITION"));

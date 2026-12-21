@@ -527,9 +527,6 @@ namespace rokae_ros2_control {
         arm_joint_count_ = static_cast<size_t>(arm_joint_count);
         for (size_t i = 0; i < arm_joint_count_; ++i)
             arm_interfaces_.push_back(joint_names_[i] + "/position");
-        rcl_interfaces::msg::ParameterDescriptor descriptor;
-        descriptor.read_only = true;
-        get_node()->declare_parameter("arm_position_interfaces", arm_interfaces_, descriptor, true);
         position_ready_service_ = get_node()->create_service<std_srvs::srv::Trigger>(
             "~/position_ready", [this](std_srvs::srv::Trigger::Request::SharedPtr,
                                        std_srvs::srv::Trigger::Response::SharedPtr response) {
