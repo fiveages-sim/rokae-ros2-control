@@ -263,6 +263,19 @@ bool JodellGripper::gripMove(rokae::ArRobot& robot, int trq_set, int vel_set, in
     int num_write = 3;
     robot.XPRWModbusRTUReg(SLAVE_ADDRESS, INIT_FUNC_CODE, INIT_REG_ADDR, "int16", 
                            num_write, trq_set_vec, false, ec);
+    // RG75 can start moving even when the first write returns General failure (-1).
+    if (ec.value() == -1) {
+        bool retry;
+        {
+            std::lock_guard lock(queue_mutex_);
+            retry = failed_command_ && in_flight_ && failed_command_->matches(*in_flight_);
+        }
+        if (!retry) {
+            RCLCPP_DEBUG(logger_, "Jodell initial write not acknowledged (pos=%d): %s",
+                         pos_set, ec.message().c_str());
+            return false;
+        }
+    }
     if (ec) {
         RCLCPP_WARN_THROTTLE(logger_, *clock_, 1000,
                              "Jodell write not acknowledged (pos=%d): %s",
