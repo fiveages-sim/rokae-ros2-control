@@ -25,11 +25,11 @@ colcon build --packages-up-to rokae_ros2_control --symlink-install
 ### Bundled xCore SDK
 
 The driver and `rokae_shutdown_guard` statically link xCore SDK
-`0.7.1.ar_14`. The Linux x86_64 and aarch64 bundles include the matching
-xMateModel, Placo, Orocos KDL and g3log archives; zlib is a system dependency.
-The bundled `libplaco_all.a` and `libxCoreSDK.so.0.7.1` omit upstream debug
-info. Updating the SDK requires rebuilding both targets with the matching
-headers; replacing the shared SDK library alone does not update the plugin.
+`0.7.1.ar_17`. Both Linux architectures (x86_64 and aarch64) use the matching
+`libxCoreSDK.a` and `libxMateModel.a` archives plus system zlib.
+The bundled `libxMateModel.a` and `libxCoreSDK.so.0.7.1` omit vendor debug
+information to keep each file below the 100 MiB GitHub file limit.
+Rebuild both targets when changing SDK headers or archives.
 All three control modes use the same 1 ms `JointPosition` callback. The driver
 does not enable ServoJ or send `CartesianPosition` commands.
 
@@ -245,17 +245,10 @@ hardware:
 旋转单位 `N·m/rad`；值必须有限、大于零且不超过对应默认上限。最大值不是
 真机调试推荐值；首次验收宜在无接触条件下、按下文方法先设置经设备确认的较低刚度，
 先确认目标固件支持关节角输入，并核对 TCP、负载及柔顺方向。启动此模式前，
-驱动调用 `setFcCoor(..., FrameType::world)`，不转换刚度数组。
-当前真机测试中，修改传入的旋转矩阵未观察到力控方向变化。实测平移刚度轴对应为：
-
-| 物理方向 | 刚度轴 |
-|---|---|
-| 前后 | `Z` |
-| 左右 | `X` |
-| 上下 | `Y` |
-
-以上仅记录当前实测的轴对应关系，不代表正负方向，也不保证与 ROS 的
-`arm_base` 坐标轴一致。不同机型、固件或安装方式应重新验证。
+驱动调用 `setFcCoor(I₄, FrameType::world)`，使用 4×4 单位阵，按原顺序下发刚度数组。
+珞石在 xCore `v3.2.1.C224.20261215` 固件中修复了世界坐标系下的力控方向问题。
+仅更新 SDK 不会更新控制器固件。请核对控制器版本，并按实际安装方式重新验证各轴
+柔顺方向及其与 ROS `arm_base` 的关系，避免沿用旧固件的轴映射。
 
 运行时对各 Rokae 硬件节点分别切换（替换 `/YOUR_ROKAE_NODE`）：
 

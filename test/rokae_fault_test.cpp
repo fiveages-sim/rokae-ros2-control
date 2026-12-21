@@ -445,9 +445,9 @@ struct CartesianSdkProbe {
         EXPECT_EQ(type, rokae::FrameType::world);
         // This checks the SDK argument, not the physical compliance axes.
         const std::array<double, 16> expected_frame{
-            0, 0, 1, 0,
+            1, 0, 0, 0,
             0, 1, 0, 0,
-            -1, 0, 0, 0,
+            0, 0, 1, 0,
             0, 0, 0, 1,
         };
         EXPECT_EQ(frame, expected_frame);
@@ -471,7 +471,7 @@ struct CartesianSdkProbe {
     }
 };
 
-TEST(RokaeCartesianSdk, ConfiguresWorldFrameStiffnessAndJointCallbackBeforeStartingCartesianMode) {
+TEST(RokaeCartesianSdk, ConfiguresIdentityWorldFrameStiffnessAndJointCallbackBeforeStartingCartesianMode) {
     CartesianSdkProbe controller;
     const std::function<rokae::JointPosition()> callback = [] { return rokae::JointPosition(7); };
     const detail::CartesianStiffness stiffness{100, 200, 300, 10, 20, 30};

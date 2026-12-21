@@ -48,16 +48,11 @@ else()
     set(ROKAE_LIB_DIR "x86_64")
 endif()
 
-# xCore SDK 0.7.1.ar_14: static Linux dependencies, shared by the plugin and guard.
+# xCore SDK 0.7.1.ar_17: static Linux dependencies, shared by the plugin and guard.
 set(ROKAE_SDK_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/librokae/lib/Linux/${ROKAE_LIB_DIR}")
 set(ROKAE_SDK_LINK_LIBRARIES
         "${ROKAE_SDK_LIB_DIR}/libxCoreSDK.a"
-        -Wl,--start-group
-        "${ROKAE_SDK_LIB_DIR}/libplaco_all.a"
         "${ROKAE_SDK_LIB_DIR}/libxMateModel.a"
-        "${ROKAE_SDK_LIB_DIR}/liborocos-kdl.a"
-        "${ROKAE_SDK_LIB_DIR}/libg3log.a"
-        -Wl,--end-group
         pthread
         rt
         ${CMAKE_DL_LIBS}

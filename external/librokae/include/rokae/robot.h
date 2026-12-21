@@ -635,6 +635,22 @@ namespace rokae {
     */
    std::vector<double> getRobotCfg_DHparam(bool get_nominal, error_code &ec) noexcept;
 
+   /**
+    * @brief 设置DH参数。param_all和param_link都非空代表同时设置，否则根据精度补偿开关决定设置哪个。
+    * @param[in] param_all 精度补偿开对应的DH参数, 顺序依次为各轴的Alpha[°], A[mm], D[mm], Theta[°]
+    * @param[in] param_link 精度补偿开关对应的DH参数
+    * @param[out] ec 错误码
+    */
+   void setRobotCfg_DHparam(const std::vector<double> &param_all, const std::vector<double> &param_link, error_code &ec) noexcept;
+
+   /**
+    * @brief 设置机器人零点。精度补偿打开时只设置calibrate_angle_all，关闭时都设置
+    * @param[in] calibrate_angle_all 精度补偿开对应的编码器数值
+    * @param[in] calibrate_angle_link 精度补偿开关对应的编码器数值
+    * @param[out] ec 错误码
+    */
+   void setRobotCfg_CalibrateZero(const std::vector<double> &calibrate_angle_all, const std::vector<double> &calibrate_angle_link, error_code &ec) noexcept;
+
    //  --------------    MotionControlMode::NrtRLTask   ------------------
    //  ----------------         RL工程相关指令            -------------------
 
@@ -869,6 +885,20 @@ namespace rokae {
     */
    void syncTimeWithServer(error_code &ec) noexcept;
 
+  //获取重力补偿的状态
+  /**
+    * @brief 获取重力补偿的状态
+    * @return true:打开；false：关闭
+    */
+  bool getGravityCompensationState() noexcept;
+
+  //获取精度补偿的状态
+  /**
+    * @brief 获取精度补偿的状态
+    * @return true:打开；false：关闭
+    */
+  bool getAccuracyCompensationState() noexcept;
+
    /**
     * @brief 检验笛卡尔轨迹是否可达，直线轨迹
     * @param[in] start 起始点
@@ -926,6 +956,12 @@ namespace rokae {
     * @brief 析构Robot对象时会让机器人停止运动
     */
    virtual ~BaseRobot() noexcept;
+
+   /**
+    * @brief 用于构造附加模块
+    * @return XService
+    */
+   std::shared_ptr<XService> getXService() const;
 
   protected:
 
@@ -1083,6 +1119,52 @@ namespace rokae {
     * @param[in] reduced_limits 各轴缩减限位 [下限, 上限]，单位: 弧度。各轴限位需要小于缩减限位
     */
    void setSoftLimit(bool enable, error_code &ec, const std::array<double[2], DoF> &limits = {{DBL_MAX, DBL_MAX}}, const std::array<double[2], DoF> &reduced_limits = {{DBL_MAX, DBL_MAX}}) noexcept;
+
+   /**
+    * @brief 按控制器侧换算关节角度（电机侧 ↔ 连杆侧）
+    *
+    * @note 转发到控制器的 getLinkPosFromMotor，是 MoveAbsJCommandNoflex() 的底层依赖；
+    *       需要控制器版本支持该 RPC，老版本会返回非 0 错误码。
+    *       本接口不改变机器人状态，可在任意模式（手动/自动/实时）下调用。
+    *
+    * @param[in] use_motor_side  true - 按电机侧读数换算 | false - 按连杆侧读数换算
+    *                           （该参数含义以控制器实现为准，此处按控制器原样透传）
+    * @param[in] apply_flex      true - 叠加柔性补偿 | false - 不叠加
+    *                           MoveAbsJCommandNoflex() 固定传 false
+    * @param[in,out] pos         入参为原始角度，出参为换算后的角度，单位：弧度
+    *                            joints 与 external 都会参与换算
+    * @param[out] ec             错误码；控制器不支持或通信失败时置位
+    */
+   void getLinkPosFromMotor(bool use_motor_side, bool apply_flex, JointPosition &pos, error_code &ec) noexcept;
+
+   /**
+    * @brief 构造一条**不做柔性补偿**的 MoveAbsJ 指令
+    *
+    * @note 与 MoveAbsJCommand(target, speed, zone) 的区别只在目标角度的来源：
+    *       本接口先把 target 送进控制器的 getLinkPosFromMotor(false, false, ...) 换算一次，
+    *       再把换算结果交给 MoveAbsJCommand。用于客户手上拿到的是电机侧角度、
+    *       而控制器需要连杆侧（或反之）且不希望叠加柔性形变补偿的场景。
+    *
+    *       等价于：
+    *       @code
+    *       JointPosition t2 = target;
+    *       robot.getLinkPosFromMotor(false, false, t2, ec);
+    *       MoveAbsJCommand cmd(t2, speed, zone);
+    *       @endcode
+    *
+    *       返回的指令对象用法与 MoveAbsJCommand 完全一致：
+    *       moveAppend() / executeCommand() 均可，也可与其它 NrtCommand 混排。
+    *       不合法（未连接、控制器不支持该 RPC、角度长度与轴数不符）会抛出异常。
+    *
+    * @param[in] target 目标关节点位，单位：弧度
+    * @param[in] speed  末端线速度 mm/s，语义与 MoveAbsJCommand 相同；USE_DEFAULT 表示使用默认速度
+    * @param[in] zone   转弯区 mm，语义与 MoveAbsJCommand 相同；USE_DEFAULT 表示使用默认转弯区
+    * @return 已换算过目标角度的 MoveAbsJ 指令
+    * @throw RealtimeControlException 未连接、控制器不支持或返回数据无法解析
+    */
+MoveAbsJCommand MoveAbsJCommandDirect(JointPosition target,
+                                      double speed = USE_DEFAULT,
+                                    double zone = USE_DEFAULT);
 
  };
 
@@ -1445,18 +1527,6 @@ namespace rokae {
     * @return true - 已打开
     */
    bool getAvoidSingularity(AvoidSingularityMethod method, error_code &ec) noexcept;
-
-   /**
-    * @brief 一键写零。将当前轴角写为零点。
-    * @return true:成功；false：失败
-    */
-   bool writeZero() noexcept;
-
-   /**
-    * @brief 一键标定零点。协作机型在 RSC 状态下会同步更新编码器配置。
-    * @return true:成功；false：失败
-    */
-   bool calibrateZero() noexcept;
  };
 
  /**
@@ -1485,18 +1555,6 @@ namespace rokae {
     * @param ec 错误码
     */
    void enableCompletePostureLerp(bool enable, error_code& ec) noexcept;
-
-   /**
-    * @brief 一键写零。将当前轴角写为零点。
-    * @return true:成功；false：失败
-    */
-   bool writeZero() noexcept;
-
-   /**
-    * @brief 一键标定零点。协作机型在 RSC 状态下会同步更新编码器配置。
-    * @return true:成功；false：失败
-    */
-   bool calibrateZero() noexcept;
  };
 
  /**
@@ -1518,18 +1576,6 @@ namespace rokae {
     * @throw ExecutionException 机器人实例与连接机型不符，或未授权SDK
     */
    explicit xMateErProRobot(const std::string &remoteIP, const std::string& localIP = "");
-
-   /**
-    * @brief 一键写零。将当前轴角写为零点。
-    * @return true:成功；false：失败
-    */
-   bool writeZero() noexcept;
-
-   /**
-    * @brief 一键标定零点。协作机型在 RSC 状态下会同步更新编码器配置。
-    * @return true:成功；false：失败
-    */
-   bool calibrateZero() noexcept;
  };
 
  /**
@@ -1642,20 +1688,6 @@ namespace rokae {
     */
    bool getAvoidSingularity(AvoidSingularityMethod method, error_code &ec) noexcept;
 
-   /**
-    * @brief 一键写零。将当前轴角写为零点。
-    * @note 会改写控制器零点，请在安全姿态下操作。
-    * @return true:成功；false：失败
-    */
-   bool writeZero() noexcept;
-
-   /**
-    * @brief 一键标定零点。
-    * @note 工业机型无 RSC，仅执行零点标定，不更新编码器配置。会改写控制器零点，请在安全姿态下操作。
-    * @return true:成功；false：失败
-    */
-   bool calibrateZero() noexcept;
-
   XCORESDK_DECLARE_IMPLD
  };
 
@@ -1676,20 +1708,6 @@ namespace rokae {
     * @throw NetworkException 网络连接异常
     */
    explicit PCB3Robot(const std::string &remoteIP);
-
-   /**
-    * @brief 一键写零。将当前轴角写为零点。
-    * @note 会改写控制器零点，请在安全姿态下操作。
-    * @return true:成功；false：失败
-    */
-   bool writeZero() noexcept;
-
-   /**
-    * @brief 一键标定零点。
-    * @note 工业机型无 RSC，仅执行零点标定，不更新编码器配置。会改写控制器零点，请在安全姿态下操作。
-    * @return true:成功；false：失败
-    */
-   bool calibrateZero() noexcept;
  };
 
  /**

@@ -110,43 +110,47 @@ namespace rokae {
    cartesianImpedance, ///< 实时笛卡尔空间阻抗控制
    torque              ///< 实时力矩控制
  };
-
  namespace RtSupportedFields {
   /// 说明：数据名后为数据类型
   /// ArrayXD = std::array<double, DoF> , DoF为轴数
   /// Array6D = std::array<double, 6>, 以此类型
-  constexpr const char *jointPos_m = "q_m";   ///< 电机编码器位置换算得到的关节端实际角度 [rad] - ArrayXD
-  constexpr const char *jointPos_c = "q_c";   ///< 指令关节角度 [rad] - ArrayXD。仅在打开实时模式控制之后数据有效。
-  constexpr const char *servoJointPos_c = "servo_q_c"; ///< servoj 通道的指令关节角度（积分前）[rad] - ArrayXD。仅在打开实时模式控制之后数据有效。
-  constexpr const char *jointVel_m = "dq_m";  ///< 关节速度 [rad/s]- ArrayXD
-  constexpr const char *jointVel_c = "dq_c";  ///< 指令关节速度 [rad/s] - ArrayXD。仅在打开实时模式控制之后数据有效。
-  constexpr const char *jointAcc_m = "ddq_m"; ///< 关节加速度 [rad/s^2] - ArrayXD。仅在打开实时模式控制之后数据有效。
-  constexpr const char *jointAcc_c = "ddq_c"; ///< 指令关节加速度 [rad/s^2] - ArrayXD。仅在打开实时模式控制之后数据有效。
-  constexpr const char *tcpPose_m  = "pos_m"; ///< 末端位姿, 相对于基坐标系, 行优先齐次变换矩阵 - Array16D
-  constexpr const char *tcpPoseAbc_m = "pos_abc_m"; ///< 末端位姿, 相对于基坐标系 [X,Y,Z,Rx,Ry,Rz] - Array6D
-  constexpr const char *tcpPose_c  = "pos_c"; ///< 发送的末端位姿指令, 相对于基坐标系, 行优先齐次变换矩阵 - Array16D。仅在打开实时模式控制之后数据有效。
-  constexpr const char *tcpVel_m   = "pos_vel_m"; ///< 机器人末端线速度和角速度 - Array6D。仅在打开实时模式控制之后数据有效。
-  constexpr const char *tcpVel_c   = "pos_vel_c"; ///< 指令机器人末端线速度和角速度 - Array6D。仅在打开实时模式控制之后数据有效。
-  constexpr const char *tcpAcc_m   = "pos_acc_m"; ///< 机器人末端加速度 - Array6D。仅在打开实时模式控制之后数据有效。
-  constexpr const char *tcpAcc_c   = "pos_acc_c"; ///< 指令机器人末端加速度 - Array6D。仅在打开实时模式控制之后数据有效。
-  constexpr const char *exJointPos_m = "ex_q_m"; ///< 外部轴关节位置 [rad] 导轨[m] - Array6D 实际有效数据个数为外部轴数
-  constexpr const char *exJointVel_m = "ex_dq_m"; ///< 外部轴关节速度 [rad/s] 导轨[m/s] - Array6D 实际有效数据个数为外部轴数
-  constexpr const char *exMotor_m = "ex_motor_m"; ///< 外部轴原始电机侧位置 - Array6D 实际有效数据个数为外部轴数
-  constexpr const char *elbow_m    = "psi_m";     ///< 臂角 [rad] - double
-  constexpr const char *elbow_c    = "psi_c";     ///< 指令臂角 [rad] - double。仅在打开实时模式控制之后数据有效。
-  constexpr const char *elbowVel_c = "psi_vel_c"; ///< 指令臂角速度 [rad/s] - double。仅在打开实时模式控制之后数据有效。
-  constexpr const char *elbowAcc_c = "psi_acc_c"; ///< 指令臂角加速度 [rad/s] - double。仅在打开实时模式控制之后数据有效。
-  constexpr const char *tau_m      = "tau_m";     ///< 关节端力矩传感器测得的关节力矩 [Nm] - ArrayXD
-  constexpr const char *tau_c      = "tau_c";     ///< 指令关节力矩 [Nm] - ArrayXD。仅在打开实时模式控制之后数据有效。
-  constexpr const char *tauFiltered_m    = "tau_filtered_m"; ///< 滤波后关节力矩 [Nm] - ArrayXD。仅在打开实时模式控制之后数据有效。
-  constexpr const char *tauVel_c         = "tau_vel_c";      ///< 指令力矩微分 [Nm/s] - ArrayXD。仅在打开实时模式控制之后数据有效。
-  constexpr const char *tauExt_inBase    = "tau_ext_base";   ///< 基坐标系中末端六维力和力矩 [Nm] - Array6D。仅在打开实时模式控制之后数据有效。
-  constexpr const char *tauExt_inStiff   = "tau_ext_stiff";  ///< 力控坐标系中外部六维力和力矩 [Nm] - Array6D。仅在打开实时模式控制之后数据有效。
-  constexpr const char *theta_m          = "theta_m";        ///< 电机编码器位置，尚未换算为关节角度 - ArrayXD
-  constexpr const char *thetaVel_m       = "theta_vel_m";        ///< 电机侧速度，尚未换算为关节速度 - ArrayXD
-  constexpr const char *motorTau         = "motor_tau";          ///< 电机输出力矩 - ArrayXD
-  constexpr const char *motorTauFiltered = "motor_tau_filtered"; ///< 滤波后电机转矩 - ArrayXD。仅在打开实时模式控制之后数据有效。
-  constexpr const char *keypads  = "io_keypad";    ///< 末端按键状态 - ArrayXD
+  constexpr const char *jointPos_m        = "q_m";                ///< 关节角度 [rad] - ArrayXD。注意：重力补偿开则等于补偿后连杆侧角度，关则等效电机侧角度
+  constexpr const char *jointPos_c        = "q_c";                ///< 指令关节角度 [rad] - ArrayXD。仅在打开实时模式控制之后数据有效。
+  constexpr const char *servoJointPos_c   = "servo_q_c";          ///< servoj 通道的指令关节角度（积分前）[rad] - ArrayXD。仅在打开实时模式控制之后数据有效。
+  constexpr const char *jointVel_m        = "dq_m";               ///< 关节速度 [rad/s]- ArrayXD
+  constexpr const char *jointVel_c        = "dq_c";               ///< 指令关节速度 [rad/s] - ArrayXD。仅在打开实时模式控制之后数据有效。
+  constexpr const char *jointAcc_m        = "ddq_m";              ///< 关节加速度 [rad/s^2] - ArrayXD。仅在打开实时模式控制之后数据有效。
+  constexpr const char *jointAcc_c        = "ddq_c";              ///< 指令关节加速度 [rad/s^2] - ArrayXD。仅在打开实时模式控制之后数据有效。
+
+  constexpr const char *tcpPose_m         = "pos_m";              ///< 末端位姿, 相对于基坐标系, 行优先齐次变换矩阵 - Array16D。注意：重力补偿开则等于补偿后连杆侧位姿，关则等效电机侧位姿。
+  constexpr const char *tcpPoseAbc_m      = "pos_abc_m";          ///< 末端位姿, 相对于基坐标系 [X,Y,Z,Rx,Ry,Rz] - Array6D。注意：重力补偿开则等于补偿后连杆侧位姿，关则等效电机侧位姿。
+  constexpr const char *tcpPose_c         = "pos_c";              ///< 发送的末端位姿指令, 相对于基坐标系, 行优先齐次变换矩阵 - Array16D。仅在打开实时模式控制之后数据有效。
+
+  constexpr const char *tcpVel_m          = "pos_vel_m";          ///< 机器人末端线速度和角速度  - Array6D。仅在打开实时模式控制之后数据有效。
+  constexpr const char *tcpVel_c          = "pos_vel_c";          ///< 指令机器人末端线速度和角速度  - Array6D。仅在打开实时模式控制之后数据有效。
+  constexpr const char *tcpAcc_m          = "pos_acc_m";          ///< 机器人末端加速度 - Array6D。仅在打开实时模式控制之后数据有效。
+  constexpr const char *tcpAcc_c          = "pos_acc_c";          ///< 指令机器人末端加速度 - Array6D。仅在打开实时模式控制之后数据有效。
+
+  constexpr const char *exJointPos_m      = "ex_q_m";             ///< 外部轴关节位置 [rad] 导轨[m] - Array6D 实际有效数据个数为外部轴数
+  constexpr const char *exJointVel_m      = "ex_dq_m";            ///< 外部轴关节速度 [rad/s] 导轨[m/s] - Array6D 实际有效数据个数为外部轴数
+  constexpr const char *exMotor_m         = "ex_motor_m";         ///< 外部轴原始电机侧位置 - Array6D 实际有效数据个数为外部轴数
+
+  constexpr const char *elbow_m           = "psi_m";              ///< 臂角 [rad] - double
+  constexpr const char *elbow_c           = "psi_c";              ///< 指令臂角 [rad] - double。仅在打开实时模式控制之后数据有效。
+  constexpr const char *elbowVel_c        = "psi_vel_c";          ///< 指令臂角速度 [rad/s] - double。仅在打开实时模式控制之后数据有效。
+  constexpr const char *elbowAcc_c        = "psi_acc_c";          ///< 指令臂角加速度 [rad/s] - double。仅在打开实时模式控制之后数据有效。
+
+  constexpr const char *tau_m             = "tau_m";              ///< 关节传感器力矩值 [Nm] - ArrayXD。注意：不包含摩擦力
+  constexpr const char *tau_c             = "tau_c";              ///< 指令关节力矩 [Nm] - ArrayXD。仅在打开实时模式控制之后数据有效。注意：此数据在控制器侧加上重力矩才是最后发送的指令值
+  constexpr const char *tauFiltered_m     = "tau_filtered_m";     ///< 滤波后关节传感器力矩值 [Nm] - ArrayXD。仅在打开实时模式控制之后数据有效。
+  constexpr const char *tauVel_c          = "tau_vel_c";          ///< 指令力矩微分 [Nm/s] - ArrayXD。仅在打开实时模式控制之后数据有效。
+  constexpr const char *tauExt_inBase     = "tau_ext_base";       ///< 基坐标系中末端六维力和力矩 [Nm] - Array6D。仅在打开实时模式控制之后数据有效。
+  constexpr const char *tauExt_inStiff    = "tau_ext_stiff";      ///< 力控坐标系中外部六维力和力矩 [Nm] - Array6D。仅在打开实时模式控制之后数据有效。
+  constexpr const char *theta_m           = "theta_m";            ///< 电机编码器位置，尚未换算为关节角度 - ArrayXD
+  constexpr const char *thetaVel_m        = "theta_vel_m";        ///< 电机侧速度，尚未换算为关节速度 - ArrayXD
+  constexpr const char *motorTau          = "motor_tau";          ///< 电机输出力矩 - ArrayXD。注意：包含摩擦力，和关节侧转矩存在减速比关系
+  constexpr const char *motorTauFiltered  = "motor_tau_filtered"; ///< 滤波后电机转矩 - ArrayXD。仅在打开实时模式控制之后数据有效。
+  constexpr const char *keypads           = "io_keypad";          ///< 末端按键状态 - ArrayXD
  }
  /**
   * @enum StopLevel

@@ -496,6 +496,29 @@ struct ServoBatchStatus {
     */
    void MoveC(double speed, CartesianPosition& start, CartesianPosition& aux, CartesianPosition& target);
 
+ /**
+   * @brief 设置是否启用实时运动的动态软限位提前停车。
+   * @param enabled true 开启，false 关闭。
+   * @param ec 设置失败时返回错误码。
+   * @note 在控制器空闲时调用，设置在下一次 startMove() 时生效。
+   */
+  void setSoftLimitEnabled(bool enabled, error_code &ec) noexcept;
+
+  private:
+       //新增软限位阈值接口
+      /**
+     * @brief 设置动态软限位提前停车距离，下次启动实时运动时生效。
+     * @param min_distance_deg 最小停车距离，单位为度。
+     * @param max_distance_deg 最大停车距离，单位为度。
+     * @param ec 设置结果。
+     * @note 两值均为 0 时关闭动态提前停车。启用时要求 0 < min < max。
+     */
+    void setSoftLimitStopThreshold(double min_distance_deg,
+                                  double max_distance_deg,
+                                  error_code &ec) noexcept;
+
+
+
  };
 
  /**
