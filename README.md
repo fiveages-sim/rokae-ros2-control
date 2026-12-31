@@ -384,6 +384,19 @@ ros2 param set /ar5_right_system tool_velocity 0.2
 ros2 param set /ar5_right_system tool_torque 0.3
 ```
 
+Each `RokaeHardware` node also exposes read-only `string` version parameters
+(`sdk_version` from `rokae::BaseRobot::sdkVersion()` during `on_init()`, and
+`controller_version` from `robotInfo().version` after connecting during
+activation). In dual-arm setups, the two independent nodes each report their
+own controller's version; `controller_version` is `"unknown"` before
+activation, on read failure, and after deactivation/cleanup/error disconnects.
+External `ros2 param set` requests on either parameter are rejected.
+
+```bash
+ros2 param get /ar5_left_system sdk_version
+ros2 param get /ar5_left_system controller_version
+```
+
 The `left_tool_*` / `right_tool_*` names are removed for Rokae. Update custom
 hardware XML and scripts that explicitly set those names. Tianji's dual-arm
 `MarvinHardware` and separate USB/CAN end-effector drivers retain their existing

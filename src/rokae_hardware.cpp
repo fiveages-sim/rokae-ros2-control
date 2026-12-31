@@ -539,11 +539,13 @@ namespace rokae_ros2_control {
         std::fill(joint_impedance_.begin(), joint_impedance_.end(), 0.0);
 
         if (!declareControlParameters(params)) return hardware_interface::CallbackReturn::ERROR;
+        declareVersionParameters();
 
         RCLCPP_INFO(get_node()->get_logger(), "==============================================");
         RCLCPP_INFO(get_node()->get_logger(), "RokaeHardware initialized successfully");
         RCLCPP_INFO(get_node()->get_logger(), "  Arm IP: %s", arm_ip_.c_str());
         RCLCPP_INFO(get_node()->get_logger(), "  Local IP: %s", local_ip_.c_str());
+        RCLCPP_INFO(get_node()->get_logger(), "  SDK version: %s", sdk_version_.c_str());
         RCLCPP_INFO(get_node()->get_logger(), "  Number of joints: %d", joint_count);
         RCLCPP_INFO(get_node()->get_logger(), "  Control mode: %s", controlModeName(ctrl_mode_));
         RCLCPP_INFO(get_node()->get_logger(), "  CPU affinity: rt=%d", rt_cpu_affinity_);
@@ -887,11 +889,79 @@ namespace rokae_ros2_control {
         return true;
     }
 
+    static bool isVersionParamName(const std::string &name) {
+        return name == "sdk_version" || name == "controller_version";
+    }
+
+    void RokaeHardware::publishVersionParameter(const std::string &name, const std::string &value) {
+        if (!get_node() || !get_node()->has_parameter(name)) {
+            return;
+        }
+        struct WriterGuard {
+            std::atomic<std::thread::id> &slot;
+            explicit WriterGuard(std::atomic<std::thread::id> &target) : slot(target) {
+                slot.store(std::this_thread::get_id(), std::memory_order_release);
+            }
+            ~WriterGuard() {
+                slot.store(std::thread::id{}, std::memory_order_release);
+            }
+        } guard(version_param_writer_thread_);
+
+        const auto result = get_node()->set_parameter(rclcpp::Parameter(name, value));
+        if (!result.successful) {
+            RCLCPP_WARN(get_node()->get_logger(),
+                        "Failed to update ROS parameter '%s': %s",
+                        name.c_str(), result.reason.c_str());
+        }
+    }
+
+    void RokaeHardware::declareVersionParameters() {
+        const std::string sdk_ver = rokae::BaseRobot::sdkVersion();
+        sdk_version_ = sdk_ver.empty() ? "unknown" : sdk_ver;
+        controller_version_ = "unknown";
+
+        const auto ensure_version_param = [this](const std::string &name, const std::string &value) {
+            if (get_node()->has_parameter(name)) {
+                if (get_node()->get_parameter(name).get_type() != rclcpp::ParameterType::PARAMETER_STRING) {
+                    try { get_node()->undeclare_parameter(name); } catch (...) {}
+                } else {
+                    publishVersionParameter(name, value);
+                    return;
+                }
+            }
+            if (!get_node()->has_parameter(name)) {
+                get_node()->declare_parameter<std::string>(
+                    name, value, rcl_interfaces::msg::ParameterDescriptor{}, true);
+            }
+        };
+
+        ensure_version_param("sdk_version", sdk_version_);
+        ensure_version_param("controller_version", controller_version_);
+    }
+
     rcl_interfaces::msg::SetParametersResult RokaeHardware::paramCallback(
         const std::vector<rclcpp::Parameter> &params) {
-        std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
         rcl_interfaces::msg::SetParametersResult result;
         result.successful = true;
+
+        bool all_version_params = !params.empty();
+        for (const auto &param : params) {
+            const std::string &pname = param.get_name();
+            if (isVersionParamName(pname)) {
+                if (version_param_writer_thread_.load(std::memory_order_acquire) != std::this_thread::get_id()) {
+                    result.successful = false;
+                    result.reason = pname + " is read-only";
+                    return result;
+                }
+            } else {
+                all_version_params = false;
+            }
+        }
+        if (all_version_params) {
+            return result;
+        }
+
+        std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
         if (rt_control_faulted_) {
             result.successful = false;
             result.reason = "Rokae fault is latched; restart the hardware process";
@@ -1484,6 +1554,25 @@ namespace rokae_ros2_control {
 
             RCLCPP_INFO(get_node()->get_logger(), "Connected to robot at %s", arm_ip_.c_str());
 
+            {
+                std::error_code info_ec;
+                const auto info = arm_robot_->robotInfo(info_ec);
+                if (!info_ec && !info.version.empty()) {
+                    controller_version_ = info.version;
+                    publishVersionParameter("controller_version", controller_version_);
+                    RCLCPP_INFO(get_node()->get_logger(),
+                                "Rokae versions for arm %s: controller=%s, sdk=%s",
+                                arm_ip_.c_str(), controller_version_.c_str(), sdk_version_.c_str());
+                } else {
+                    controller_version_ = "unknown";
+                    publishVersionParameter("controller_version", controller_version_);
+                    RCLCPP_WARN(get_node()->get_logger(),
+                                "Failed to read Rokae controller version for arm %s (sdk=%s): %s",
+                                arm_ip_.c_str(), sdk_version_.c_str(),
+                                info_ec ? info_ec.message().c_str() : "empty version");
+                }
+            }
+
             // 设置机器人操作模式为自动模式
             std::error_code ec;
             arm_robot_->setOperateMode(rokae::OperateMode::automatic, ec);
@@ -1801,6 +1890,21 @@ namespace rokae_ros2_control {
         }
         for (auto* member : members) {
             if (member->arm_robot_ || member->rt_controller_) watchdog->fail();
+        }
+        std::vector<RokaeHardware*> version_reset_members;
+        version_reset_members.reserve(members.size());
+        for (auto* member : members) {
+            if (member->controller_version_ != "unknown") {
+                member->controller_version_ = "unknown";
+                version_reset_members.push_back(member);
+            }
+        }
+        // Release lifecycle_mutex_ before calling rclcpp set_parameter() to avoid
+        // AB-BA deadlock with paramCallback() (which holds rclcpp's parameter mutex
+        // before acquiring lifecycle_mutex_).
+        parameter_locks.clear();
+        for (auto* member : version_reset_members) {
+            member->publishVersionParameter("controller_version", "unknown");
         }
         return success;
     }

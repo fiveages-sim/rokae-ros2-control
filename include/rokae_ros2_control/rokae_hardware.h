@@ -184,6 +184,10 @@ namespace rokae_ros2_control {
         // Empty resolves the installed helper; tests inject an SDK-free child.
         std::string startup_reset_helper_path_;
         rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_callback_handle_;
+        // Version parameters (read-only string params exposed on get_node())
+        std::string sdk_version_{"unknown"};
+        std::string controller_version_{"unknown"};
+        std::atomic<std::thread::id> version_param_writer_thread_{};
 
         // 实时控制线程
         std::thread rt_control_thread_;
@@ -271,6 +275,8 @@ namespace rokae_ros2_control {
 
         bool declareControlParameters(
             const hardware_interface::HardwareComponentInterfaceParams &params);
+        void declareVersionParameters();
+        void publishVersionParameter(const std::string &name, const std::string &value);
 
         rcl_interfaces::msg::SetParametersResult paramCallback(
             const std::vector<rclcpp::Parameter> &params);
